@@ -309,7 +309,7 @@ function omniDurationString(modelName, durationNum) {
 /**
  * 本地/内网图 → base64（图床上传失败时的兜底，与可灵 I2V 一致）
  */
-function resolveImageInputForOmniLocalBase64(rawUrl, files_base_url, storage_local_path, log, video_gen_id) {
+async function resolveImageInputForOmniLocalBase64(rawUrl, files_base_url, storage_local_path, log, video_gen_id) {
   const raw = (rawUrl || '').trim();
   if (!raw) return null;
   if (raw.startsWith('data:')) return raw;
@@ -320,15 +320,15 @@ function resolveImageInputForOmniLocalBase64(rawUrl, files_base_url, storage_loc
     if (relPath) {
       const filePath = path.join(storage_local_path, relPath);
       try {
-        if (fs.existsSync(filePath)) {
-          const buf = fs.readFileSync(filePath);
-          const ext = path.extname(filePath).toLowerCase();
-          const mime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp' }[ext] || 'image/jpeg';
-          log.info('[KlingOmni] 图床失败兜底 → base64', { file: filePath, video_gen_id });
-          return 'data:' + mime + ';base64,' + buf.toString('base64');
-        }
+        const buf = await fs.promises.readFile(filePath);
+        const ext = path.extname(filePath).toLowerCase();
+        const mime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp' }[ext] || 'image/jpeg';
+        log.info('[KlingOmni] 图床失败兜底 → base64', { file: filePath, video_gen_id });
+        return 'data:' + mime + ';base64,' + buf.toString('base64');
       } catch (e) {
-        log.warn('[KlingOmni] 读本地图失败', { error: e.message, video_gen_id });
+        if (e && e.code !== 'ENOENT') {
+          log.warn('[KlingOmni] 读本地图失败', { error: e.message, video_gen_id });
+        }
       }
     }
   }
@@ -381,7 +381,7 @@ async function resolveVolcOmniImageAsync(rawUrl, files_base_url, storage_local_p
   if (isPublicHttp) return raw;
 
   if (storage_local_path && !useImageProxyForVideo()) {
-    const b64 = resolveVolcClassicImage(raw, files_base_url, storage_local_path, log, video_gen_id, `ref_${index}`);
+    const b64 = await resolveVolcClassicImage(raw, files_base_url, storage_local_path, log, video_gen_id, `ref_${index}`);
     if (b64 && String(b64).startsWith('data:')) {
       log.info('[VolcOmni] 本地参考图 → base64（image_proxy.use_for_video 未启用）', { video_gen_id, index });
       return b64;
@@ -503,6 +503,18 @@ function isSeedance2FamilyModel(modelName) {
 }
 
 /**
+ * 经典「火山引擎」协议下是否应改走「全能/多图参考」实现：
+ * 方舟 Seedance 2.x（含 doubao-seedance-2.5-260628 等新版本）本身支持多图参考，
+ * 但配置常选标准 volcengine 协议；此时不能按经典首尾帧逻辑把多出的参考图丢掉。
+ */
+function shouldUseVolcOmniMultiReference(protocol, modelName, referenceUrls) {
+  if (String(protocol || '').toLowerCase() !== 'volcengine') return false;
+  if (!isSeedance2FamilyModel(modelName)) return false;
+  const refs = Array.isArray(referenceUrls) ? referenceUrls.filter(Boolean) : [];
+  return refs.length > 0;
+}
+
+/**
  * 火山 Seedance 系列：按模型版本归一化时长（秒）。
  * - 2.5：4–30 或 -1；2.0：4–15 或 -1
  * - 1.5 Pro/Lite：5–12（官方文档）
@@ -569,7 +581,7 @@ async function callVolcengineOmniVideoApi(config, log, opts) {
     voice_reference_url,   // Seedance 2.0 音色参考（全能模式专用）
   } = opts;
 
-  const url = buildVideoUrl(config, { defaultEndpoint: '/v1/videos/generations' });
+  const url = buildVideoUrl(config);
   const model = getModelFromConfig(config, preferredModel);
   const finalModel = normalizeVolcModel(model);
   const is25 = isSeedance25Model(finalModel, config);
@@ -627,15 +639,13 @@ async function callVolcengineOmniVideoApi(config, log, opts) {
         if (relPath) {
           const filePath = path.join(storage_local_path, relPath);
           try {
-            if (fs.existsSync(filePath)) {
-              const buf = fs.readFileSync(filePath);
-              const ext = path.extname(filePath).toLowerCase();
-              const mime =
-                { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.bmp': 'image/bmp' }[
-                  ext
-                ] || 'image/png';
-              u = 'data:' + mime + ';base64,' + buf.toString('base64');
-            }
+            const buf = await fs.promises.readFile(filePath);
+            const ext = path.extname(filePath).toLowerCase();
+            const mime =
+              { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.bmp': 'image/bmp' }[
+                ext
+              ] || 'image/png';
+            u = 'data:' + mime + ';base64,' + buf.toString('base64');
           } catch (_) {}
         }
       }
@@ -662,13 +672,11 @@ async function callVolcengineOmniVideoApi(config, log, opts) {
         if (relPath) {
           const filePath = path.join(storage_local_path, relPath);
           try {
-            if (fs.existsSync(filePath)) {
-              const buf = fs.readFileSync(filePath);
-              const ext = path.extname(filePath).toLowerCase();
-              const mime =
-                { '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.m4a': 'audio/mp4', '.ogg': 'audio/ogg' }[ext] || 'audio/mpeg';
-              voiceUrl = 'data:' + mime + ';base64,' + buf.toString('base64');
-            }
+            const buf = await fs.promises.readFile(filePath);
+            const ext = path.extname(filePath).toLowerCase();
+            const mime =
+              { '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.m4a': 'audio/mp4', '.ogg': 'audio/ogg' }[ext] || 'audio/mpeg';
+            voiceUrl = 'data:' + mime + ';base64,' + buf.toString('base64');
           } catch (_) {}
         }
       }
@@ -984,15 +992,17 @@ function getVolcVideoBase(config) {
 }
 
 /**
- * 非官方火山厂商（中转、自托管等）走 OpenAI/即梦类路径；默认 /video/generations 为旧版中转。
- * volcengine_omni 传入 defaultEndpoint: '/v1/videos/generations' 以对齐方舟文档与 302.ai / jimeng-free-api。
+ * 显式选择 volcengine_omni 时，默认使用方舟任务接口；自定义 endpoint 仍可覆盖。
  */
 function buildVideoUrl(config, options = {}) {
   const p = (config.provider || '').toLowerCase();
+  const proto = resolveVideoProtocol(config);
   const isVolc = p === 'volces' || p === 'volcengine' || p === 'volc';
   if (isVolc) return getVolcVideoBase(config) + VOLC_VIDEO_CREATE_PATH;
   const base = (config.base_url || '').replace(/\/$/, '');
-  const fallbackEp = options.defaultEndpoint != null ? options.defaultEndpoint : '/video/generations';
+  const fallbackEp = proto === 'volcengine_omni'
+    ? VOLC_VIDEO_CREATE_PATH
+    : (options.defaultEndpoint != null ? options.defaultEndpoint : '/video/generations');
   let ep = config.endpoint || fallbackEp;
   if (!ep.startsWith('/')) ep = '/' + ep;
   return base + ep;
@@ -1113,7 +1123,7 @@ function buildQueryUrl(config, taskId, extras = {}) {
   else if (proto === 'xai') defaultEp = '/v1/videos/{taskId}';
   else if (proto === 'veo3') defaultEp = '/v1/video/query?id={taskId}';
   else if (isDashScope) defaultEp = '/api/v1/tasks/{taskId}';
-  else if (proto === 'volcengine_omni') defaultEp = '/v1/videos/generations/async/{taskId}';
+  else if (proto === 'volcengine_omni') defaultEp = VOLC_VIDEO_QUERY_PATH + '/{taskId}';
   else defaultEp = '/video/task/{taskId}';
   let ep = config.query_endpoint || defaultEp;
   ep = String(ep).replace(/\{taskId\}/gi, encodeURIComponent(taskId)).replace(/\{task_id\}/gi, encodeURIComponent(taskId)).replace(/\{id\}/gi, encodeURIComponent(taskId));
@@ -1445,16 +1455,16 @@ async function callKlingVideoApi(config, log, opts) {
       if (relPath) {
         const filePath = require('path').join(storage_local_path, relPath);
         try {
-          if (require('fs').existsSync(filePath)) {
-            const buf = require('fs').readFileSync(filePath);
-            const ext = require('path').extname(filePath).toLowerCase();
-            const mime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp' }[ext] || 'image/jpeg';
-            imageInput = 'data:' + mime + ';base64,' + buf.toString('base64');
-            log.info('[Kling视频] 本地图片 → base64', { file: filePath, size_kb: Math.round(buf.length / 1024), video_gen_id });
-          }
+          const buf = await fs.promises.readFile(filePath);
+          const ext = path.extname(filePath).toLowerCase();
+          const mime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp' }[ext] || 'image/jpeg';
+          imageInput = 'data:' + mime + ';base64,' + buf.toString('base64');
+          log.info('[Kling视频] 本地图片 → base64', { file: filePath, size_kb: Math.round(buf.length / 1024), video_gen_id });
         } catch (e) {
-          log.warn('[Kling视频] 读取本地图片失败', { error: e.message, video_gen_id });
-          imageInput = rawImgUrl;
+          if (e && e.code !== 'ENOENT') {
+            log.warn('[Kling视频] 读取本地图片失败', { error: e.message, video_gen_id });
+            imageInput = rawImgUrl;
+          }
         }
       }
     } else {
@@ -1604,7 +1614,7 @@ async function callDashScopeVideoApi(config, log, opts) {
   }
 
   /** ?????? base_url ? localhost????????????? base64??? DashScope ? download image failed */
-  function toImageInput(value) {
+  async function toImageInput(value) {
     if (!value || !String(value).trim()) return null;
     const s = String(value).trim();
     let relPath = null;
@@ -1619,8 +1629,7 @@ async function callDashScopeVideoApi(config, log, opts) {
     if (!relPath) return toPublicUrl(s);
     const filePath = path.join(storage_local_path, relPath);
     try {
-      if (!fs.existsSync(filePath)) return toPublicUrl(s);
-      const buf = fs.readFileSync(filePath);
+      const buf = await fs.promises.readFile(filePath);
       const ext = path.extname(filePath).toLowerCase();
       const mime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.bmp': 'image/bmp' }[ext] || 'image/png';
       return 'data:' + mime + ';base64,' + buf.toString('base64');
@@ -1636,8 +1645,8 @@ async function callDashScopeVideoApi(config, log, opts) {
     url = base + DASHSCOPE_IMAGE2VIDEO;
     const firstRaw = (first_frame_url && first_frame_url.trim()) || (image_url && image_url.trim());
     const lastRaw = (last_frame_url && last_frame_url.trim()) || firstRaw;
-    const firstUrl = toImageInput(firstRaw);
-    const lastUrl = toImageInput(lastRaw);
+    const firstUrl = await toImageInput(firstRaw);
+    const lastUrl = await toImageInput(lastRaw);
     if (!firstUrl || !lastUrl) {
       return { error: 'wan2.2-kf2v-flash ?????????' };
     }
@@ -1656,7 +1665,7 @@ async function callDashScopeVideoApi(config, log, opts) {
   } else if (model === 'wan2.6-i2v-flash') {
     url = base + DASHSCOPE_VIDEO_GENERATION;
     const imgRaw = (image_url && image_url.trim()) || (first_frame_url && first_frame_url.trim());
-    const imgUrl = toImageInput(imgRaw);
+    const imgUrl = await toImageInput(imgRaw);
     if (!imgUrl) return { error: 'wan2.6-i2v-flash ??????' };
     body = {
       model,
@@ -1848,7 +1857,7 @@ async function loadImageAsOmniBase64Part(rawUrl, files_base_url, storage_local_p
       const filePath = path.isAbsolute(relPath) ? relPath : path.join(storage_local_path, relPath);
       try {
         if (fs.existsSync(filePath)) {
-          const buf = fs.readFileSync(filePath);
+          const buf = await fs.promises.readFile(filePath);
           const ext = path.extname(filePath).toLowerCase();
           const mime_type = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp' }[ext] || 'image/jpeg';
           return { type: 'image', data: buf.toString('base64'), mime_type };
@@ -2074,12 +2083,10 @@ async function callGeminiVideoApi(config, log, opts, db = null) {
       if (relPath) {
         const filePath = path.join(storage_local_path, relPath);
         try {
-          if (fs.existsSync(filePath)) {
-            const buf = fs.readFileSync(filePath);
-            const ext = path.extname(filePath).toLowerCase();
-            mimeType = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp' }[ext] || 'image/jpeg';
-            imageB64 = buf.toString('base64');
-          }
+          const buf = await fs.promises.readFile(filePath);
+          const ext = path.extname(filePath).toLowerCase();
+          mimeType = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp' }[ext] || 'image/jpeg';
+          imageB64 = buf.toString('base64');
         } catch (_) {}
       }
     } else {
@@ -2208,7 +2215,9 @@ async function loadViduReferenceImageBuffer(rawImgUrl, publicImgUrl, storage_loc
       const afterStatic = raw.split('/static/')[1];
       if (afterStatic) {
         const localFile = path.join(storage_local_path, afterStatic.replace(/^\//, ''));
-        if (fs.existsSync(localFile)) buf = fs.readFileSync(localFile);
+        try {
+          buf = await fs.promises.readFile(localFile);
+        } catch (_) {}
       }
     }
     if (!buf) {
@@ -2612,14 +2621,21 @@ async function resolveVeo3ImageForApi(rawImgUrl, storage_local_path, log, video_
       const localFile = path.join(storage_local_path, safeRel);
       const resolved = path.resolve(localFile);
       const baseResolved = path.resolve(storage_local_path);
-      if (resolved.startsWith(baseResolved) && fs.existsSync(localFile)) {
-        const buf = fs.readFileSync(localFile);
-        const ext = path.extname(localFile).toLowerCase();
-        const mime = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp' }[ext] || 'image/jpeg';
-        const proxyUrl = await uploadToImageProxy(buf, mime, log, tag);
-        if (proxyUrl) return { kind: 'url', value: proxyUrl };
-        log.warn('[视频参考图] 本地图床失败 → base64', { video_gen_id });
-        return { kind: 'data', value: `data:${mime};base64,${buf.toString('base64')}` };
+      if (resolved.startsWith(baseResolved)) {
+        let buf = null;
+        try {
+          buf = await fs.promises.readFile(localFile);
+        } catch (e) {
+          if (!e || e.code !== 'ENOENT') throw e;
+        }
+        if (buf) {
+          const ext = path.extname(localFile).toLowerCase();
+          const mime = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp' }[ext] || 'image/jpeg';
+          const proxyUrl = await uploadToImageProxy(buf, mime, log, tag);
+          if (proxyUrl) return { kind: 'url', value: proxyUrl };
+          log.warn('[视频参考图] 本地图床失败 → base64', { video_gen_id });
+          return { kind: 'data', value: `data:${mime};base64,${buf.toString('base64')}` };
+        }
       }
     } catch (e) {
       log.warn('[视频参考图] 读本地文件失败', { error: e.message, video_gen_id });
@@ -3155,11 +3171,11 @@ async function callSoraVideoApi(config, log, opts) {
   // aspect_ratio ? size???? 4 ?????720x1280 / 1280x720 / 1024x1792 / 1792x1024?
   const sizeMap = {
     '9:16': '720x1280',  // ????
-    '3:4':  '1024x1792', // ????
-    '1:1':  '720x1280',  // ????????
+    '3:4':  '720x960',
+    '1:1':  '1024x1024',
     '16:9': '1280x720',  // ????
-    '4:3':  '1280x720',  // ????
-    '21:9': '1792x1024', // ????
+    '4:3':  '960x720',
+    '21:9': '1680x720',
   };
   const size = sizeMap[aspect_ratio || ''] || '720x1280';
 
@@ -3186,11 +3202,17 @@ async function callSoraVideoApi(config, log, opts) {
         const afterStatic = rawImgUrl.split('/static/')[1];
         if (afterStatic && storage_local_path) {
           const localFile = path.join(storage_local_path, afterStatic.replace(/^\//, ''));
-          if (fs.existsSync(localFile)) {
-            imageBuffer = fs.readFileSync(localFile);
+          let buf = null;
+          try {
+            buf = await fs.promises.readFile(localFile);
+          } catch (e) {
+            if (!e || e.code !== 'ENOENT') throw e;
+          }
+          if (buf) {
             const ext = path.extname(localFile).toLowerCase();
             const mimeMap = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp' };
             imageMime = mimeMap[ext] || 'image/jpeg';
+            imageBuffer = buf;
             imageFilename = path.basename(localFile);
             log.info('[Sora] ????????', { file: localFile, size_kb: Math.round(imageBuffer.length / 1024), video_gen_id });
           } else {
@@ -3371,21 +3393,19 @@ async function resolveJimengApiImageBuffer(rawUrl, files_base_url, storage_local
     if (relPath) {
       const filePath = path.join(storage_local_path, relPath);
       try {
-        if (fs.existsSync(filePath)) {
-          const buf = fs.readFileSync(filePath);
-          return { buffer: buf, filename: path.basename(filePath) || 'ref_' + index + '.jpg' };
-        }
+        const buf = await fs.promises.readFile(filePath);
+        return { buffer: buf, filename: path.basename(filePath) || 'ref_' + index + '.jpg' };
       } catch (e) {
-        log.warn('[JimengAI] 读本地参考图失败', { error: e.message, video_gen_id, index });
+        if (e && e.code !== 'ENOENT') {
+          log.warn('[JimengAI] 读本地参考图失败', { error: e.message, video_gen_id, index });
+        }
       }
     }
   }
   if (raw.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(raw)) {
     try {
-      if (fs.existsSync(raw)) {
-        const buf = fs.readFileSync(raw);
-        return { buffer: buf, filename: path.basename(raw) || 'ref_' + index + '.jpg' };
-      }
+      const buf = await fs.promises.readFile(raw);
+      return { buffer: buf, filename: path.basename(raw) || 'ref_' + index + '.jpg' };
     } catch (_) {}
   }
   const isPublicHttp = /^https?:\/\//i.test(raw) && !/localhost|127\.0\.0\.1/i.test(raw);
@@ -3557,16 +3577,42 @@ async function callJimengAiApiVideo(config, log, opts) {
 
 function resolveXaiVideoResolution(resolution) {
   const s = String(resolution || '').toLowerCase();
-  if (s.includes('480')) return '480p';
-  if (s.includes('720')) return '720p';
+  if (s.includes('1080') || s.includes('1920')) return '1080p';
+  if (s.includes('960') || s.includes('1556')) return '960p';
+  if (s.includes('480') || s.includes('848')) return '480p';
+  if (s.includes('720') || s.includes('1280')) return '720p';
   return '720p';
 }
 
-/** grok-video-3 等官方示例：size 为 "720P" / "480P"（大写 P） */
+/** 中转 grok-video-3 等：size 为 "720P" / "480P"（大写 P） */
 function formatGrokVideo3Size(resolution) {
   const s = resolveXaiVideoResolution(resolution);
-  if (String(s).includes('480')) return '480P';
+  if (s === '480p') return '480P';
   return '720P';
+}
+
+/**
+ * 官方 api.x.ai / grok-imagine：size 仅允许
+ * 848x480 | 1556x960 | 1280x720 | 1920x1080
+ *（画幅仍由 aspect_ratio 控制，这里按清晰度档映射）
+ */
+function formatXaiOfficialSize(resolution) {
+  const tier = resolveXaiVideoResolution(resolution);
+  if (tier === '480p') return '848x480';
+  if (tier === '960p') return '1556x960';
+  if (tier === '1080p') return '1920x1080';
+  return '1280x720';
+}
+
+function isOfficialXaiHost(config) {
+  return /api\.x\.ai/i.test(String(config?.base_url || ''));
+}
+
+/** 官方 Imagine 或直连 api.x.ai：必须用 WxH，不能传 480P */
+function usesXaiOfficialPixelSize(config, modelName) {
+  const m = String(modelName || '').toLowerCase();
+  if (/grok-imagine/.test(m)) return true;
+  return isOfficialXaiHost(config);
 }
 
 function clampXaiDuration(d) {
@@ -3575,9 +3621,13 @@ function clampXaiDuration(d) {
   return Math.min(15, Math.max(1, n));
 }
 
-/** 模型名同时含 grok 与 video（不必相邻，如 grok-video-3、grok_imagine_1.0_video_apimart）→ images[] + size */
+/**
+ * 中转站 grok-video-*：images[] + size(480P/720P)。
+ * 官方 grok-imagine-* 不走此分支（即使名字里带 video）。
+ */
 function isXaiGrokVideoStyleModel(modelName) {
   const m = String(modelName || '').toLowerCase();
+  if (/grok-imagine/.test(m)) return false;
   return /grok/.test(m) && /video/.test(m);
 }
 
@@ -3593,8 +3643,8 @@ function mergeXaiVideoImageUrls(imageUrlForApi, resolvedRefStrings, max = 10) {
 
 /**
  * xAI 视频（官方两套）：
- * - grok + video 模型：images: string[]、size（720P）、aspect_ratio、duration（中转 grok-video-3 等同此）。
- * - 其余 grok-imagine：image.url、resolution、duration、reference_images（主图与额外参考图可同时存在）。
+ * - 中转 grok-video-*：images[] + size(480P/720P)。
+ * - 官方 grok-imagine-* / api.x.ai：image.url + size(WxH，如 848x480/1280x720)，禁止 480P。
  */
 async function callXaiVideoApi(config, log, opts) {
   const {
@@ -3620,6 +3670,10 @@ async function callXaiVideoApi(config, log, opts) {
   const reso = resolveXaiVideoResolution(resolution);
   const modelName = model || 'grok-imagine-video';
   const useGrokVideoImages = isXaiGrokVideoStyleModel(modelName);
+  const officialPixelSize = usesXaiOfficialPixelSize(config, modelName);
+  const sizeValue = officialPixelSize
+    ? formatXaiOfficialSize(resolution)
+    : formatGrokVideo3Size(resolution);
 
   let imageUrlForApi = '';
   const rawMain = (image_url || '').trim();
@@ -3655,7 +3709,7 @@ async function callXaiVideoApi(config, log, opts) {
       model: modelName,
       prompt: prompt || '',
       aspect_ratio: ratio,
-      size: formatGrokVideo3Size(resolution),
+      size: sizeValue,
       duration: dur,
     };
     if (mergedImages.length) body.images = mergedImages;
@@ -3670,8 +3724,10 @@ async function callXaiVideoApi(config, log, opts) {
       prompt: prompt || '',
       duration: dur,
       aspect_ratio: ratio,
-      resolution: reso,
+      // 官方只认 WxH size；resolution 字段不再传 480p，避免网关误映射成非法 size
+      size: sizeValue,
     };
+    if (!officialPixelSize) body.resolution = reso;
     if (imageUrlForApi) {
       body.image = { url: imageUrlForApi };
       const extraRefs = mergedImages.filter((u) => u !== imageUrlForApi);
@@ -3686,6 +3742,7 @@ async function callXaiVideoApi(config, log, opts) {
       has_image: !!body.image,
       ref_count: body.reference_images?.length || 0,
       total_unique_images: mergedImages.length,
+      size: body.size,
     };
   }
 
@@ -3901,7 +3958,7 @@ function applySeedance2CertifiedAssetUrlsToVideoOpts(db, log, opts) {
  * 火山经典 Seedance（非 omni）路径：本地图片转 base64（或直传公网 URL）。
  * 同时支持 first_frame / last_frame 专用字段，以及回退到 image_url。
  */
-function resolveVolcClassicImage(rawUrl, files_base_url, storage_local_path, log, video_gen_id, roleHint) {
+async function resolveVolcClassicImage(rawUrl, files_base_url, storage_local_path, log, video_gen_id, roleHint) {
   let u = String(rawUrl || '').trim();
   if (!u) return null;
   if (u.startsWith('data:') || u.startsWith('asset://')) return u;
@@ -3928,16 +3985,14 @@ function resolveVolcClassicImage(rawUrl, files_base_url, storage_local_path, log
     if (rel) {
       const filePath = path.join(storage_local_path, rel);
       try {
-        if (fs.existsSync(filePath)) {
-          const buf = fs.readFileSync(filePath);
-          const ext = path.extname(filePath).toLowerCase();
-          const mime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.bmp': 'image/bmp' }[ext] || 'image/png';
-          const b64 = 'data:' + mime + ';base64,' + buf.toString('base64');
-          if (log && log.info) {
-            log.info('[Volc] 本地首/尾帧已转为 base64 提交', { video_gen_id, role: roleHint, rel: rel.slice(0, 80) });
-          }
-          return b64;
+        const buf = await fs.promises.readFile(filePath);
+        const ext = path.extname(filePath).toLowerCase();
+        const mime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.bmp': 'image/bmp' }[ext] || 'image/png';
+        const b64 = 'data:' + mime + ';base64,' + buf.toString('base64');
+        if (log && log.info) {
+          log.info('[Volc] 本地首/尾帧已转为 base64 提交', { video_gen_id, role: roleHint, rel: rel.slice(0, 80) });
         }
+        return b64;
       } catch (_) {}
     }
   }
@@ -4050,7 +4105,7 @@ async function callMinimaxH3VideoApi(config, log, opts) {
 
   const rawFirst = (first_frame_url || image_url || '').toString().trim();
   const rawLast = (last_frame_url || '').toString().trim();
-  const firstForApi = resolveVolcClassicImage(
+  const firstForApi = await resolveVolcClassicImage(
     rawFirst,
     files_base_url,
     storage_local_path,
@@ -4060,7 +4115,7 @@ async function callMinimaxH3VideoApi(config, log, opts) {
   );
   let lastForApi = null;
   if (rawLast) {
-    lastForApi = resolveVolcClassicImage(rawLast, files_base_url, storage_local_path, log, video_gen_id, 'last_frame');
+    lastForApi = await resolveVolcClassicImage(rawLast, files_base_url, storage_local_path, log, video_gen_id, 'last_frame');
   }
   if (firstForApi && lastForApi && firstForApi === lastForApi) lastForApi = null;
 
@@ -4076,7 +4131,7 @@ async function callMinimaxH3VideoApi(config, log, opts) {
     }
   } else if (refs.length) {
     for (let i = 0; i < Math.min(refs.length, 9); i++) {
-      const refUrl = resolveVolcClassicImage(
+      const refUrl = await resolveVolcClassicImage(
         refs[i],
         files_base_url,
         storage_local_path,
@@ -4370,6 +4425,37 @@ async function callVideoApi(db, log, opts) {
     });
   }
 
+  // 标准「火山引擎」协议 + Seedance 2.x 家族模型 + 参考图：按方舟全能协议发送，
+  // 否则多图参考会被经典首尾帧链路丢弃（issue #49）
+  if (shouldUseVolcOmniMultiReference(protocol, model, opts.reference_urls)) {
+    log.info('[VolcOmni] Seedance 2.x 多图参考：经典协议改走全能实现', {
+      video_gen_id: opts.video_gen_id,
+      model,
+    });
+    return callVolcengineOmniVideoApi(config, log, {
+      prompt,
+      model,
+      duration: opts.duration,
+      aspect_ratio,
+      resolution: opts.resolution,
+      seed: opts.seed,
+      camera_fixed: opts.camera_fixed,
+      watermark: opts.watermark,
+      generate_audio: opts.generate_audio,
+      first_frame_url: opts.first_frame_url,
+      last_frame_url: opts.last_frame_url,
+      first_frame_local_path: opts.first_frame_local_path,
+      last_frame_local_path: opts.last_frame_local_path,
+      image_url: opts.image_url,
+      reference_urls: opts.reference_urls,
+      files_base_url: opts.files_base_url,
+      storage_local_path: opts.storage_local_path,
+      video_gen_id: opts.video_gen_id,
+      voice_reference_url: opts.voice_reference_url,
+      seedance_image_sources: opts.seedance_image_sources,
+    });
+  }
+
   // Veo3 protocol (api_protocol = 'veo3')
   if (protocol === 'veo3') {
     return callVeo3VideoApi(config, log, {
@@ -4445,10 +4531,10 @@ async function callVideoApi(db, log, opts) {
   const rawLast = (opts.last_frame_url || opts.last_frame_local_path || '').toString().trim();
 
   // 使用新 helper 解析（自动处理 localhost → base64、asset:// 直传、公网 URL）
-  const firstForApi = resolveVolcClassicImage(rawFirst, files_base_url || opts.files_base_url, storage_local_path || opts.storage_local_path, log, video_gen_id, 'first_frame');
+  const firstForApi = await resolveVolcClassicImage(rawFirst, files_base_url || opts.files_base_url, storage_local_path || opts.storage_local_path, log, video_gen_id, 'first_frame');
   let lastForApi = null;
   if (rawLast) {
-    lastForApi = resolveVolcClassicImage(rawLast, files_base_url || opts.files_base_url, storage_local_path || opts.storage_local_path, log, video_gen_id, 'last_frame');
+    lastForApi = await resolveVolcClassicImage(rawLast, files_base_url || opts.files_base_url, storage_local_path || opts.storage_local_path, log, video_gen_id, 'last_frame');
   }
 
   // 去重：如果 first 和 last 指向同一资源，只保留 first（极少见）
@@ -4504,7 +4590,7 @@ async function callVideoApi(db, log, opts) {
   // 向后兼容：没有任何 first/last 字段时，单张 image_url 仍按老逻辑作为 first_frame（i2v）
   if (!hasAnyFrame && image_url && image_url.trim()) {
     // 极少数兜底（正常流程不会走到这里，因为 rawFirst 已包含 image_url）
-    const legacy = resolveVolcClassicImage(image_url, files_base_url || opts.files_base_url, storage_local_path || opts.storage_local_path, log, video_gen_id, 'image_url_fallback');
+    const legacy = await resolveVolcClassicImage(image_url, files_base_url || opts.files_base_url, storage_local_path || opts.storage_local_path, log, video_gen_id, 'image_url_fallback');
     if (legacy) {
       const p = { type: 'image_url', image_url: { url: legacy } };
       p.role = 'first_frame';
@@ -5018,6 +5104,8 @@ module.exports = {
   getDefaultVideoConfig,
   callVideoApi,
   pollVideoTask,
+  buildVideoUrl,
+  buildQueryUrl,
   normalizeAspectRatioForApi,
   isPlausibleHttpVideoUrl,
   pickProxyVideoUrl,
@@ -5034,6 +5122,7 @@ module.exports = {
   formatVideoPostBodyForLog,
   isSeedance2FamilyModel,
   isSeedance25Model,
+  shouldUseVolcOmniMultiReference,
   normalizeVolcengineDuration,
   isMinimaxH3Model,
   getMinimaxApiRoot,
@@ -5041,4 +5130,10 @@ module.exports = {
   extractMinimaxH3VideoUrl,
   normalizeMinimaxH3Duration,
   normalizeMinimaxH3Resolution,
+  formatXaiOfficialSize,
+  formatGrokVideo3Size,
+  usesXaiOfficialPixelSize,
+  isXaiGrokVideoStyleModel,
+  resolveVolcClassicImage,
+  loadViduReferenceImageBuffer,
 };

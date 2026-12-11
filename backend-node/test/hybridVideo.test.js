@@ -30,6 +30,16 @@ test('migration preserves old storyboard data and is idempotent',t=>{
   const {db}=fixture(t);migrate(db);assert.equal(db.prepare('SELECT video_prompt FROM storyboards WHERE id=1').get().video_prompt,'A person opens a letter.');
   assert.equal(db.prepare('SELECT actual_cost FROM video_generations').all().length,0);
 });
+test('scene single-prompt migration repairs an existing database without changing saved scene prompts',t=>{
+  const {db}=fixture(t);
+  db.prepare("INSERT INTO scenes(id,drama_id,location,prompt,polished_prompt) VALUES(1,1,'Studio','Original scene','Saved four-view prompt')").run();
+  db.exec('ALTER TABLE scenes DROP COLUMN polished_prompt_single');
+  migrate(db);migrate(db);
+  const scene=db.prepare('SELECT prompt,polished_prompt,polished_prompt_single FROM scenes WHERE id=1').get();
+  assert.equal(scene.prompt,'Original scene');
+  assert.equal(scene.polished_prompt,'Saved four-view prompt');
+  assert.equal(scene.polished_prompt_single,null);
+});
 test('shot overrides episode and project; all-shot action clears overrides',t=>{
   const {db,cloud}=fixture(t);
   models.select(db,{scope:'project',drama_id:1,key:models.LOCAL.key});
