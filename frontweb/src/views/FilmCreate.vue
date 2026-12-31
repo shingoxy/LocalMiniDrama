@@ -538,11 +538,22 @@
                   size="small"
                   type="primary"
                   plain
-                  :loading="batchCharImageRunning"
-                  :disabled="!allDramaCharacters.length || batchAllPromptsRunning || batchCharPromptRunning || batchCharImageRunning"
-                  @click="onBatchGenerateAllCharacterImages()"
+                  :loading="batchCharImageRunning && batchCharImageMode === 'sfw'"
+                  :disabled="!allDramaCharacters.length || batchAllPromptsRunning || batchCharPromptRunning || batchCharImageRunning || batchAllImagesRunning"
+                  @click="onBatchGenerateAllSfwCharacterImages()"
                 >
-                  一键生成全部角色图
+                  一键生成全部 SFW 角色图
+                </el-button>
+                <el-button
+                  v-if="allDramaCharacters.some((c) => isNsfwEligible(c))"
+                  size="small"
+                  type="danger"
+                  plain
+                  :loading="batchCharImageRunning && batchCharImageMode === 'nsfw'"
+                  :disabled="batchAllPromptsRunning || batchCharPromptRunning || batchCharImageRunning || batchAllImagesRunning"
+                  @click="onBatchGenerateAllNsfwCharacterImages()"
+                >
+                  一键生成全部 NSFW 角色图
                 </el-button>
                 <el-button v-if="batchCharImageRunning" size="small" type="danger" plain @click="batchCharImageStopping = true">停止</el-button>
                 <span v-if="batchCharImageRunning" style="font-size:12px;color:#409eff">
@@ -684,7 +695,7 @@
                         >
                           <div
                             class="char-cand-thumb"
-                            :title="`Seed: ${cand.seed ?? '未知'} · 点击查看大图`"
+                            :title="`${cand.casting_label ? cand.casting_label + ' · ' : ''}Seed: ${cand.seed ?? '未知'} · 点击查看大图`"
                             @click="openImagePreview(assetImageUrl(cand))"
                           >
                             <img :src="assetImageUrl(cand)" alt="" />
@@ -2105,7 +2116,9 @@
                 title="点击放大预览"
                 @click="openImagePreview(assetImageUrl(cand))"
               />
-              <div class="dialog-cand-seed" :title="`Seed: ${cand.seed ?? '未知'}`">Seed {{ cand.seed ?? '-' }}</div>
+              <div class="dialog-cand-seed" :title="`${cand.casting_label ? cand.casting_label + ' · ' : ''}Seed: ${cand.seed ?? '未知'}`">
+                {{ cand.casting_label ? `${cand.casting_label} · ` : '' }}Seed {{ cand.seed ?? '-' }}
+              </div>
               <div class="dialog-cand-actions">
                 <el-button
                   :type="cand.is_selected ? 'success' : 'primary'"
@@ -3517,7 +3530,8 @@ const {
   onDeleteCharLibrary, onAddCharacterToLibrary, onAddCharacterToMaterialLibrary,
   onAddCharFromLibrary, onAddDramaCharToEpisode,
   batchCharPromptRunning, batchCharPromptStopping, batchCharPromptProgress, onBatchGenerateCharacterPrompts,
-  batchCharImageRunning, batchCharImageStopping, batchCharImageProgress, onBatchGenerateAllCharacterImages,
+  batchCharImageRunning, batchCharImageStopping, batchCharImageMode, batchCharImageProgress,
+  onBatchGenerateAllCharacterImages, onBatchGenerateAllSfwCharacterImages, onBatchGenerateAllNsfwCharacterImages,
   MULTI_SEED_COUNT, isMultiSeedEnabled, onToggleCharMultiSeed, multiSeedSavingIds, charDrawProgress, charNsfwDrawProgress, stopCharDraw,
   isNsfwEligible, hasNsfwImage, nsfwPreviewUrl, isNsfwRevealed, toggleNsfwReveal,
 } = useCharacters({ store, dramaId, currentEpisodeId, getSelectedStyle, getSkipAiOnImageGen: () => skipAiOnImageGen.value, loadDrama, pollTask, pollUntilResourceHasImage, hasAssetImage })
@@ -7765,17 +7779,36 @@ function stopBatchAllImages() {
   batchImageStopping.value = true
 }
 
-// 顶栏总控：严格串行排队 角色图 → 道具图 → 场景图 → 分镜/首尾帧，确保分镜拿到最新资产参考图
+// 顶栏总控：严格串行排队 角色图 → 道具图 → 场景图 → 分镜/首尾帧；有待补 NSFW 角色时提示先完成 SFW 挑脸
 async function startBatchAllImages() {
   if (!dramaId.value || batchAllImagesRunning.value || pipelineRunning.value) return
+  const pendingNsfwChars = (store.drama?.characters || []).filter((c) => isNsfwEligible(c) && !hasNsfwImage(c))
+  if (pendingNsfwChars.length > 0) {
+    try {
+      await ElMessageBox.confirm(
+        `当前仍有 ${pendingNsfwChars.length} 个角色待生成 NSFW 绑定图（${pendingNsfwChars.map((c) => c.name || `#${c.id}`).join('、')}）。\n建议先完成全部 SFW 角色图并挑脸，再点击「一键生成全部 NSFW 角色图」锁脸生成，避免分镜提前误用旧脸。`,
+        '先完成 SFW 挑脸？',
+        {
+          confirmButtonText: '仅先生成全部 SFW 角色图',
+          cancelButtonText: '跳过 NSFW 继续全部',
+          distinguishCancelAndClose: true,
+          type: 'warning',
+        }
+      )
+      await onBatchGenerateAllSfwCharacterImages({ silent: false })
+      return
+    } catch (action) {
+      if (action !== 'cancel') return
+    }
+  }
   batchAllImagesRunning.value = true
   batchAllImagesStopping.value = false
   batchAllImagesStage.value = ''
   let totalFailed = 0
   let totalDone = 0
   try {
-    batchAllImagesStage.value = '1/4 角色图'
-    const cRes = await onBatchGenerateAllCharacterImages({ silent: true })
+    batchAllImagesStage.value = '1/4 SFW 角色图'
+    const cRes = await onBatchGenerateAllSfwCharacterImages({ silent: true })
     totalFailed += cRes?.failed || 0
     totalDone += cRes?.current || 0
     if (batchAllImagesStopping.value) return

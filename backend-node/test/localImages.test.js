@@ -246,7 +246,12 @@ test('local asset negative prompts reach the persisted record and ComfyUI graph'
   const explicit = client.createAndGenerateImage(db, log, { character_id: 1, prompt: 'A person.', user_negative_prompt: 'blurry' });
   assert.equal((await done(db, stored.id)).negative_prompt, 'wrong clothing, watermark');
   assert.equal((await done(db, explicit.id)).negative_prompt, 'blurry');
-  assert.deepEqual(mock.graphs.map(g => g['5'].inputs.negative_prompt).sort(), ['blurry', 'wrong clothing, watermark']);
+  const sentNegatives = mock.graphs.map(g => g['5'].inputs.negative_prompt).sort();
+  assert.ok(sentNegatives[0].startsWith('blurry,'));
+  assert.match(sentNegatives[0], /plastic skin/);
+  assert.ok(sentNegatives[1].startsWith('wrong clothing, watermark,'));
+  assert.match(sentNegatives[1], /plastic skin/);
+  assert.equal((sentNegatives[1].match(/watermark/gi) || []).length, 1);
 });
 
 test('prop generation uses the local task, preserves main image and supports deliberate selection', async t => {

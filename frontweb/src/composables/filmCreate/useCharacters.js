@@ -84,6 +84,7 @@ export function useCharacters(deps) {
   const batchCharPromptProgress = ref({ current: 0, total: 0, failed: 0 })
   const batchCharImageRunning = ref(false)
   const batchCharImageStopping = ref(false)
+  const batchCharImageMode = ref('')
   const batchCharImageProgress = ref({ current: 0, total: 0, failed: 0, label: '' })
   // 每张 NSFW 角色图独立记录是否已解除毛玻璃遮罩（默认全部隐藏）
   const revealedNsfwIds = reactive(new Set())
@@ -698,9 +699,12 @@ export function useCharacters(deps) {
     }
   }
 
-  async function onBatchGenerateAllCharacterImages({ forceAll = false, silent = false } = {}) {
+  /**
+   * 阶段一：仅批量生成全剧 SFW 角色图（多 Seed 角色自动展开 5 张 + 5 档差异化选角词）。
+   * 完成后如仍有待生成的 NSFW 角色，弹窗引导用户先挑脸再执行阶段二，避免锁错脸浪费算力。
+   */
+  async function onBatchGenerateAllSfwCharacterImages({ forceAll = false, silent = false } = {}) {
     if (batchCharImageRunning.value) return { ok: false, skipped: true }
-    // 统一面向全剧全部角色，串行先生成 SFW 主图再锁脸生成绑定 NSFW 图；开启多Seed抽卡的角色自动展开为 5 个不同 Seed
     const list = (store.drama?.characters?.length ? store.drama.characters : store.currentEpisode?.characters) ?? []
     if (!list.length) {
       if (!silent) ElMessage.info('暂无角色')
@@ -709,18 +713,18 @@ export function useCharacters(deps) {
     const buildQueue = (force) => {
       const q = []
       for (const c of list) {
+        if (!force && hasAssetImage(c)) continue
         const count = isMultiSeedEnabled(c) ? MULTI_SEED_COUNT : 1
-        if (force || !hasAssetImage(c)) {
-          const seeds = generateDistinctSeeds(count)
-          for (let i = 0; i < count; i++) {
-            q.push({ char: c, kind: 'sfw', seed: seeds[i], drawIndex: i + 1, drawTotal: count })
-          }
-        }
-        if (isNsfwEligible(c) && (force || !hasNsfwImage(c))) {
-          const nsfwSeeds = generateDistinctSeeds(count)
-          for (let i = 0; i < count; i++) {
-            q.push({ char: c, kind: 'nsfw', seed: nsfwSeeds[i], drawIndex: i + 1, drawTotal: count })
-          }
+        const seeds = generateDistinctSeeds(count)
+        for (let i = 0; i < count; i++) {
+          q.push({
+            char: c,
+            kind: 'sfw',
+            seed: seeds[i],
+            castingPresetIndex: count > 1 ? i : undefined,
+            drawIndex: i + 1,
+            drawTotal: count,
+          })
         }
       }
       return q
@@ -730,8 +734,8 @@ export function useCharacters(deps) {
       if (silent) return { ok: true, total: 0, current: 0, failed: 0 }
       try {
         await ElMessageBox.confirm(
-          `全剧 ${list.length} 个角色的 SFW / 绑定 NSFW 图片均已存在，是否全部重新生成？`,
-          '一键生成全部角色图',
+          `全剧 ${list.length} 个角色的 SFW 角色图均已存在，是否全部重新生成？`,
+          '一键生成全部 SFW 角色图',
           { confirmButtonText: '全部重新生成', cancelButtonText: '取消', type: 'info' }
         )
         queue = buildQueue(true)
@@ -743,41 +747,137 @@ export function useCharacters(deps) {
 
     batchCharImageRunning.value = true
     batchCharImageStopping.value = false
+    batchCharImageMode.value = 'sfw'
     batchCharImageProgress.value = { current: 0, total: queue.length, failed: 0, label: '' }
     let failed = 0
     let current = 0
     try {
       for (const job of queue) {
         if (batchCharImageStopping.value) break
-        const tag = job.kind === 'nsfw' ? 'NSFW' : 'SFW'
-        const suffix = job.drawTotal > 1 ? `${tag} ${job.drawIndex}/${job.drawTotal}` : tag
+        const suffix = job.drawTotal > 1 ? `SFW ${job.drawIndex}/${job.drawTotal}` : 'SFW'
         const label = `${job.char.name || job.char.id} (${suffix})`
         batchCharImageProgress.value = { current, total: queue.length, failed, label }
-        if (job.kind === 'sfw') {
-          const res = await onGenerateCharacterImage(job.char, { silent: true, seed: job.seed, drawCount: 1 })
-          if (!res?.ok) failed++
+        const res = await onGenerateCharacterImage(job.char, {
+          silent: true,
+          seed: job.seed,
+          drawCount: 1,
+          castingPresetIndex: job.castingPresetIndex,
+        })
+        if (!res?.ok) failed++
+        current++
+        batchCharImageProgress.value = { current, total: queue.length, failed, label }
+      }
+      await loadDrama()
+      const stopped = batchCharImageStopping.value
+      const refreshedList = (store.drama?.characters?.length ? store.drama.characters : store.currentEpisode?.characters) ?? list
+      const pendingNsfwNames = refreshedList
+        .filter((c) => isNsfwEligible(c) && !hasNsfwImage(c))
+        .map((c) => c.name || `#${c.id}`)
+      if (!silent) {
+        if (stopped) {
+          ElMessage.info('一键生成全部 SFW 角色图已停止')
+        } else if (pendingNsfwNames.length > 0) {
+          await ElMessageBox.alert(
+            `SFW 角色图已全部生成（共 ${current - failed}/${queue.length} 张成功${failed ? `，失败 ${failed} 张` : ''}）。\n\n共有 ${pendingNsfwNames.length} 个角色待生成 NSFW 绑定图：${pendingNsfwNames.join('、')}。\n\n请先在备选卡池中挑选满意的人脸并点击「选用」，确认脸型后再点击「一键生成全部 NSFW 角色图」锁脸生成。`,
+            '请先挑选 NSFW 角色对应的人脸',
+            { confirmButtonText: '知道了', type: 'info' }
+          ).catch(() => {})
+        } else if (failed === 0) {
+          ElMessage.success(`全部 SFW 角色图生成完成（共 ${current} 张）`)
         } else {
-          // 串行执行：该角色的首张 SFW 主图落库后，后端会自动用它锁脸生成 NSFW 图
-          const res = await onGenerateCharacterNsfwImage(job.char, { skipConfirm: true, silent: true, seed: job.seed, drawCount: 1 })
-          if (!res?.ok) failed++
+          ElMessage.warning(`SFW 角色图完成 ${current - failed}/${queue.length} 张，失败 ${failed} 张`)
         }
+      }
+      return { ok: failed === 0, total: queue.length, current, failed, stopped, pendingNsfwCount: pendingNsfwNames.length }
+    } finally {
+      batchCharImageRunning.value = false
+      batchCharImageStopping.value = false
+      batchCharImageMode.value = ''
+    }
+  }
+
+  /**
+   * 阶段二：在用户从 SFW 卡池挑完人脸后，仅针对已有 SFW 主图且标记为 NSFW 的角色锁脸生成绑定 NSFW 图。
+   * 严格不传选角换脸档位，保证同一角色 NSFW 与选定 SFW 脸部一致。
+   */
+  async function onBatchGenerateAllNsfwCharacterImages({ forceAll = false, silent = false } = {}) {
+    if (batchCharImageRunning.value) return { ok: false, skipped: true }
+    const list = (store.drama?.characters?.length ? store.drama.characters : store.currentEpisode?.characters) ?? []
+    const eligible = list.filter((c) => isNsfwEligible(c))
+    if (!eligible.length) {
+      if (!silent) ElMessage.info('当前剧集没有标记为 NSFW 的角色')
+      return { ok: true, total: 0, current: 0, failed: 0 }
+    }
+    const missingSfwNames = eligible.filter((c) => !hasAssetImage(c)).map((c) => c.name || `#${c.id}`)
+    const buildQueue = (force) => {
+      const q = []
+      for (const c of eligible) {
+        if (!hasAssetImage(c)) continue
+        if (!force && hasNsfwImage(c)) continue
+        const count = isMultiSeedEnabled(c) ? MULTI_SEED_COUNT : 1
+        const seeds = generateDistinctSeeds(count)
+        for (let i = 0; i < count; i++) {
+          q.push({ char: c, kind: 'nsfw', seed: seeds[i], drawIndex: i + 1, drawTotal: count })
+        }
+      }
+      return q
+    }
+    let queue = buildQueue(forceAll)
+    if (!queue.length) {
+      if (silent) return { ok: true, total: 0, current: 0, failed: 0 }
+      if (missingSfwNames.length > 0) {
+        ElMessage.warning(`尚有 ${missingSfwNames.length} 个 NSFW 角色未生成 SFW 主图（${missingSfwNames.join('、')}），请先完成 SFW 角色图并挑脸`)
+        return { ok: true, total: 0, current: 0, failed: 0 }
+      }
+      try {
+        await ElMessageBox.confirm(
+          `全部 ${eligible.length} 个 NSFW 角色的绑定图均已存在，是否按当前选定的 SFW 脸全部重新生成？`,
+          '一键生成全部 NSFW 角色图',
+          { confirmButtonText: '全部重新生成', cancelButtonText: '取消', type: 'warning' }
+        )
+        queue = buildQueue(true)
+      } catch {
+        return { ok: true, cancelled: true, total: 0, current: 0, failed: 0 }
+      }
+    }
+    if (!queue.length) return { ok: true, total: 0, current: 0, failed: 0 }
+
+    batchCharImageRunning.value = true
+    batchCharImageStopping.value = false
+    batchCharImageMode.value = 'nsfw'
+    batchCharImageProgress.value = { current: 0, total: queue.length, failed: 0, label: '' }
+    let failed = 0
+    let current = 0
+    try {
+      for (const job of queue) {
+        if (batchCharImageStopping.value) break
+        const suffix = job.drawTotal > 1 ? `NSFW ${job.drawIndex}/${job.drawTotal}` : 'NSFW'
+        const label = `${job.char.name || job.char.id} (${suffix})`
+        batchCharImageProgress.value = { current, total: queue.length, failed, label }
+        const res = await onGenerateCharacterNsfwImage(job.char, { skipConfirm: true, silent: true, seed: job.seed, drawCount: 1 })
+        if (!res?.ok) failed++
         current++
         batchCharImageProgress.value = { current, total: queue.length, failed, label }
       }
       await loadDrama()
       if (!silent) {
-        if (batchCharImageStopping.value) ElMessage.info('一键生成全部角色图已停止')
-        else if (failed === 0) ElMessage.success(`全部角色图生成完成（共 ${current} 张）`)
-        else ElMessage.warning(`角色图完成 ${current - failed}/${queue.length} 张，失败 ${failed} 张`)
+        const skipTip = missingSfwNames.length > 0 ? `（已跳过缺 SFW 主图：${missingSfwNames.join('、')}）` : ''
+        if (batchCharImageStopping.value) ElMessage.info('一键生成全部 NSFW 角色图已停止')
+        else if (failed === 0) ElMessage.success(`全部 NSFW 角色图生成完成（共 ${current} 张，默认毛玻璃隐藏）${skipTip}`)
+        else ElMessage.warning(`NSFW 角色图完成 ${current - failed}/${queue.length} 张，失败 ${failed} 张${skipTip}`)
       }
       return { ok: failed === 0, total: queue.length, current, failed, stopped: batchCharImageStopping.value }
     } finally {
       batchCharImageRunning.value = false
       batchCharImageStopping.value = false
+      batchCharImageMode.value = ''
     }
   }
 
-  async function onGenerateCharacterImage(char, { silent = false, seed = undefined, drawCount = undefined } = {}) {
+  // 兼容旧调用名：默认只跑 SFW 阶段，避免未挑脸前浪费 NSFW 生成
+  const onBatchGenerateAllCharacterImages = onBatchGenerateAllSfwCharacterImages
+
+  async function onGenerateCharacterImage(char, { silent = false, seed = undefined, drawCount = undefined, castingPresetIndex = undefined } = {}) {
     char.errorMsg = ''
     char.error_msg = ''
     const total = drawCount != null ? Math.max(1, Number(drawCount)) : (isMultiSeedEnabled(char) ? MULTI_SEED_COUNT : 1)
@@ -794,10 +894,12 @@ export function useCharacters(deps) {
       for (let i = 0; i < total; i++) {
         if (charDrawStopping.has(char.id)) break
         charDrawProgress[char.id] = { current: i + 1, total }
+        const presetIdx = total > 1 ? i : castingPresetIndex
         try {
           const imageOpts = {
             ...(getSkipAiOnImageGen() ? { skip_ai_polish: true } : {}),
             seed: seeds[i],
+            ...(presetIdx != null ? { casting_preset_index: presetIdx } : {}),
           }
           const res = await characterAPI.generateImage(char.id, undefined, getSelectedStyle(), imageOpts)
           const taskId = res?.image_generation?.task_id ?? res?.task_id
@@ -834,7 +936,7 @@ export function useCharacters(deps) {
         if (total > 1) {
           const okCount = done - failed
           if (charDrawStopping.has(char.id)) ElMessage.info(`多Seed抽卡已停止（已完成 ${okCount}/${total} 张）`)
-          else if (failed === 0) ElMessage.success(`已生成 ${okCount}/${total} 张不同 Seed 候选图，请在卡片下方对比选用`)
+          else if (failed === 0) ElMessage.success(`已生成 ${okCount}/${total} 张不同选角与 Seed 候选图，请在卡片下方对比选用`)
           else ElMessage.warning(`角色候选完成 ${okCount}/${total} 张，失败 ${failed} 张`)
         } else if (failed === 0) {
           ElMessage.success(lastResultUsage === 'candidate' ? '角色候选已生成，请预览后选用' : '角色图片已生成')
@@ -1339,8 +1441,11 @@ export function useCharacters(deps) {
     onBatchGenerateCharacterPrompts,
     batchCharImageRunning,
     batchCharImageStopping,
+    batchCharImageMode,
     batchCharImageProgress,
     onBatchGenerateAllCharacterImages,
+    onBatchGenerateAllSfwCharacterImages,
+    onBatchGenerateAllNsfwCharacterImages,
     MULTI_SEED_COUNT,
     isMultiSeedEnabled,
     onToggleCharMultiSeed,

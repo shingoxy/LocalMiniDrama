@@ -17,12 +17,12 @@
 | 制作环节 | 功能 |
 | --- | --- |
 | 剧本与项目 | 项目列表分页、剧集管理，剧本生成与编辑；全剧角色库分片/两阶段提取（默认保留已有手工字段与别名），统一剧集正文入口，场景、道具提取；小说导入支持最多 500 章（磁盘暂存与扩展名过滤）；新项目默认中文分镜，成片语言随提示词 |
-| 视觉资产 | 角色图、场景图、道具图、分镜图、参考帧、素材库 |
+| 视觉资产 | 角色图（两阶段 SFW 挑脸 → 锁脸 NSFW、主角默认/按需勾选 5 张多 Seed 备选卡池、NSFW 逐张默认毛玻璃隐藏）、场景图（单图/四宫格提示词透传）、道具图（静物俯拍平铺）、分镜图、参考帧、素材库 |
 | Storyboard | 列表与画布，经典分镜与全能分镜，提示词编辑、批量生成 |
 | AI Provider | 沿用现有文本、图片、视频接口；支持 DeepSeek、Seedream、Seedance、Kling、Google Gemini（含默认代理约束、在线拉取模型与 Omni Flash 视频）等配置与协议 |
 | 混合视频 | 每个 Shot 单独选模型，项目默认、整集与多选批量设置，按 Shot 路由生成 |
 | 本地 H3 | 默认通过本机 **Tela MiniMax H3**（`local:tela-minimax-h3`，独立 `tela.exe` 子进程，4 步 LightX2V + 可配置 LoRA）快速出片；保留本机 **ComfyUI MiniMax H3**（`local:minimax-h3`）可选 |
-| 本地图片 | 默认使用本机 **Krea 2**（`local:krea2`，`moodyKrea2Mix_v3-Global-FP8.safetensors`，经 ComfyUI 执行）；保留 **Qwen-Image 2.1**（`local:qwen-image-2.1`）可选；[使用说明](docs/local-images.md) |
+| 本地图片 | 默认使用本机 **Krea 2**（`local:krea2`，`moodyKrea2Mix_v3-Global-FP8.safetensors`，经 ComfyUI 执行）；保留 **Qwen-Image 2.1**（`local:qwen-image-2.1`）可选，内置模型感知提示词与负向词兼容；[使用说明](docs/local-images.md) |
 | Prompt Adapter | Universal Shot Intent，DeepSeek 转换 H3 Prompt，缓存与手工编辑保护 |
 | 成本管理 | 模型价格、月费分摊、重试预算、本机耗时、电费、单集与整季预测 |
 | 日志与安全 | 右下角实时后台日志与活跃任务抽屉（接口限本机前端访问）；素材目录边界校验、远程下载逐跳重定向与 DNS SSRF 防护、AI 配置响应密钥全量脱敏与留空保留 |
@@ -121,6 +121,13 @@ Backend 启动时自动应用 migration。更新前备份 SQLite、素材与私�
 Krea 2（`krea2_t2i` / `krea2_edit`，多参考基于 `FL_KreaReference`）与 Qwen 2.1 自动模式均在有参考图时使用编辑工作流，否则使用文生图。参考图最多六张，默认尺寸为 1024×1024，宽高需为 32 的倍数；尾帧编辑继承首帧实际尺寸。一键连续生成首尾帧时，可以使用刚完成的首帧候选生成尾帧，无须先覆盖已选主图。模板与完整操作说明见 [本地图片说明](docs/local-images.md)。
 
 新项目的一键全流程默认分镜语言为 **中文**，成片语言为 **随提示词**；已有项目的显式语言设置继续生效。本地生图不要求云端图片 Key，提示词优化仍可能使用已配置的云端文本服务。
+
+### 角色两阶段抽卡与模型感知提示词兼容
+
+- **两阶段 SFW → 挑脸 → NSFW 流程**：角色区拆分为 **`一键生成全部 SFW 角色图`** 与 **`一键生成全部 NSFW 角色图`**。阶段一仅跑 SFW，全部完成后若存在待生成的 NSFW 角色会弹窗列出名单并提示先从备选卡池挑脸点击「选用」；阶段二仅针对已有 SFW 主图的角色严格裁脸锁脸生成 NSFW 图，避免未挑脸前浪费算力。顶栏总控在检测到待补 NSFW 角色时同样优先引导先完成 SFW 挑脸。
+- **多 Seed 选角与 5 档差异化人脸词**：`characters.multi_seed` 支持持久化开关（主角 `role = 'main'` 默认开启 5 张，任意角色可自由勾选）；SFW 多张抽卡串行使用 5 个不同 Seed 并注入男女各 5 档差异化选角骨相微调词（瞬时柔化证件照/粗毛孔措辞，不改写库内原提示词），卡池支持放大预览、查看选角标签与 Seed、一键切换主图及删除废卡；NSFW 抽卡永不注入选角换脸词且每张缩略图默认独立毛玻璃隐藏。
+- **Krea 2 / Qwen-Image 2.1 提示词兼容**：[localImagePromptCompat.js](backend-node/src/utils/localImagePromptCompat.js) 统一清理 Markdown 噪声；`local:qwen-image-2.1` 会去除多余 `hyperrealism` 堆词、为角色补充自然光学人像锚点并自动去重合并 `prop` / `character` / `scene` 默认 `negative_prompt`；`local:krea2` 尊重 8 步 `cfg=1` / `ConditioningZeroOut` 与 `FL_KreaReferenceGuider` 架构，不强加负向提示词。
+- **SFW 与道具静物护栏**：SFW 角色参考表强制全衣基准并自动剥离偶发残留的 `【内容模式：18+】` 系统指令段（不影响 NSFW 分支）；道具生图与润色自动过滤 `real skin texture` / `真实皮肤纹理` / `面部毛孔` 等人像词，纯文生道具走俯拍平铺空衣物孤立静物指令，并修复了场景单图提示词 `polished_prompt_single` 在剧集接口中的透传。
 
 ## 本地 MiniMax H3 视频（默认 Tela H3 / 可选 ComfyUI H3）
 
@@ -284,6 +291,8 @@ npm run build
 2026-12-11：精选上游修复后，后端 233 项测试中 231 项通过、2 项 POSIX FIFO 测试在 Windows 跳过，另有跨平台异步读取测试通过；前端 39 项通过，生产构建成功。本轮使用离线测试与本地假服务，未启动真实 GPU 或云端生成，未对生产数据库执行迁移。
 
 2026-12-31：完成本地安全加固（素材目录边界、逐跳 SSRF/DNS 防护、AI 配置密钥全量脱敏与留空保留、日志接口限本机访问与提示词/诊断收敛）、Tela H3 / Krea 2 本地默认架构、全剧角色提取默认保留已有字段、大文件磁盘导入过滤与项目列表分页后，后端 306 项测试中 304 项通过、0 项失败、2 项在 Windows 跳过，前端 46 项测试全部通过，`frontweb` 生产构建成功（`vite build`）。本轮均基于本地离线单测与 Mock，未执行实机 GPU 生成、真实云端计费调用或浏览器端到端手工联调。
+
+2026-12-31（续）：完成 OpenAI 兼容/SSRF 与导入导出边缘加固，以及角色两阶段 SFW 挑脸 → 锁脸 NSFW 流程、主角默认/按需 5 张多 Seed 选角卡池、SFW 5 档差异化选角词、Krea 2 / Qwen-Image 2.1 模型感知提示词兼容、SFW 角色全衣护栏、道具静物俯拍平铺与人像词过滤、`scenes.polished_prompt_single` 透传后，后端 330 项测试中 328 项通过、0 项失败、2 项在 Windows 跳过，前端 55 项测试全部通过，`frontweb` 生产构建成功（`vite build`，7.77s）。本轮均基于本地离线单测与 Mock 验证，未重新拉起前后端服务，也未执行实机 GPU 抽卡对比、真实云端计费调用或浏览器端到端联调。
 
 ## Acknowledgements & License
 

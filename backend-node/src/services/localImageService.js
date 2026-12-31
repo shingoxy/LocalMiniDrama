@@ -83,7 +83,7 @@ function isStoryboardNsfw(db, shot, row, input = {}) {
   return STORYBOARD_NSFW_RE.test(text);
 }
 function requestOptions(body = {}) {
-  return Object.fromEntries(['image_model_key', 'generation_mode', 'seed', 'workflow_key', 'local_size', 'lora', 'reference_images', 'skip_ai_polish', 'variant', 'target'].filter(k => body[k] !== undefined).map(k => [k, body[k]]));
+  return Object.fromEntries(['image_model_key', 'generation_mode', 'seed', 'workflow_key', 'local_size', 'lora', 'reference_images', 'skip_ai_polish', 'variant', 'target', 'casting_preset_index'].filter(k => body[k] !== undefined).map(k => [k, body[k]]));
 }
 function metadataFields(row) { return Object.fromEntries(FIELDS.map(key => [key, key === 'generation_metadata' ? json(row[key]) : row[key]])); }
 function config(db) {
@@ -140,7 +140,14 @@ function prepare(db, body) {
     if (!Number.isFinite(body.lora.strength) || Math.abs(body.lora.strength) > 2) throw new ImageRequestError('LoRA 强度须在 -2–2');
   }
   const skipAiPolish = body.skip_ai_polish === true || body.skip_ai_polish === 1 || body.skip_ai_polish === 'true';
-  return { selection, size, seed, key, mode, metadata: { purpose: use, target_slot: targetSlot, result_usage: 'candidate', input: { generation_mode: requestedMode, reference_images: explicitRefs, lora: body.lora || null, size, size_explicit: !!body.local_size || !!(body.local_size_explicit && body.size), ...(skipAiPolish ? { skip_ai_polish: true } : {}), ...(targetSlot === 'nsfw' ? { variant: 'nsfw', target: 'nsfw' } : {}) }, cancel_requested: false } };
+  let castingPresetIndex = null;
+  if (body.casting_preset_index !== undefined && body.casting_preset_index !== null && body.casting_preset_index !== '') {
+    const parsedIdx = Number(body.casting_preset_index);
+    if (!Number.isInteger(parsedIdx) || parsedIdx < 0) throw new ImageRequestError('casting_preset_index 须为非负整数');
+    // 仅 SFW 角色参考表允许应用差异化选角微调词，NSFW 槽位严格锁脸
+    if (use === 'character' && targetSlot !== 'nsfw') castingPresetIndex = parsedIdx;
+  }
+  return { selection, size, seed, key, mode, metadata: { purpose: use, target_slot: targetSlot, result_usage: 'candidate', input: { generation_mode: requestedMode, reference_images: explicitRefs, lora: body.lora || null, size, size_explicit: !!body.local_size || !!(body.local_size_explicit && body.size), ...(skipAiPolish ? { skip_ai_polish: true } : {}), ...(targetSlot === 'nsfw' ? { variant: 'nsfw', target: 'nsfw' } : {}), ...(castingPresetIndex != null ? { casting_preset_index: castingPresetIndex } : {}) }, cancel_requested: false } };
 }
 function record(db, id, prepared) {
   if (!prepared.selection) return;
@@ -370,15 +377,34 @@ async function run(db, log, id, resume = false) {
         : row.generation_mode === 'edit' && (!isStoryboardSingle || isLastFrame || (input.reference_images || []).length > 0)
           ? 'Apply only explicitly requested changes. Preserve identity, framing, spatial layout and all unmentioned objects, clothing layers and colors. Do not transfer a color change to other garments or objects.'
           : '';
-      const prompt = [refs.map((r, i) => `Image ${i + 1}: ${r.role}.`).join('\n'), layoutInstruction, editInstruction, row.prompt].filter(Boolean).join('\n\n');
-      const bound = provider.bindWorkflow({ workflow_key: row.workflow_key, references: uploaded, reference_roles: refs.map(r => r.role), prompt, negative_prompt: row.negative_prompt, size: row.size, seed: row.seed, lora: input.lora, purpose: meta.purpose });
+      const rawPrompt = [refs.map((r, i) => `Image ${i + 1}: ${r.role}.`).join('\n'), layoutInstruction, editInstruction, row.prompt].filter(Boolean).join('\n\n');
+      const { adaptLocalImagePromptForModel } = require('../utils/localImagePromptCompat');
+      const adapted = adaptLocalImagePromptForModel({
+        modelKey: row.model_key,
+        purpose: meta.purpose,
+        targetSlot: meta.target_slot,
+        prompt: rawPrompt,
+        negativePrompt: row.negative_prompt,
+        castingPresetIndex: input.casting_preset_index,
+      });
+      const prompt = adapted.prompt;
+      const effectiveNegative = adapted.negativePrompt;
+      const bound = provider.bindWorkflow({ workflow_key: row.workflow_key, references: uploaded, reference_roles: refs.map(r => r.role), prompt, negative_prompt: effectiveNegative, size: row.size, seed: row.seed, lora: input.lora, purpose: meta.purpose });
       await provider.validate(base, bound.workflow);
       if (cancelled(db, id)) return;
       const response = await comfy.request(base, '/prompt', { prompt: bound.workflow, client_id: randomUUID() }, {}, 30000);
       if (!response.prompt_id || Object.keys(response.node_errors || {}).length) throw new Error('ComfyUI 未接受图片任务: ' + JSON.stringify(response.node_errors || response.error || {}));
       promptId = response.prompt_id;
       db.prepare('UPDATE image_generations SET provider_task_id = ? WHERE id = ?').run(promptId, id);
-      updateMetadata(db, id, { comfy_url: base, references: recorded, compiled_prompt: prompt, submitted_at: new Date().toISOString(), workflow_snapshot: bound.workflow });
+      updateMetadata(db, id, {
+        comfy_url: base,
+        references: recorded,
+        compiled_prompt: prompt,
+        ...(effectiveNegative ? { compiled_negative_prompt: effectiveNegative } : {}),
+        ...(adapted.castingPreset ? { casting_preset_index: adapted.castingPreset.index, casting_preset_label: adapted.castingPreset.label } : {}),
+        submitted_at: new Date().toISOString(),
+        workflow_snapshot: bound.workflow,
+      });
       if (cancelled(db, id)) { await comfy.cancel(base, promptId); return; }
     }
     const result = await provider.waitForOutput(base, promptId, provider.loadTemplate(row.workflow_key).mapping, {

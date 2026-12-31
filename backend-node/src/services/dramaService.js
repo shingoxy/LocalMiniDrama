@@ -180,7 +180,7 @@ function getDrama(db, dramaId, baseUrl) {
   }
   // 角色多 Seed 备选卡池：汇总已完成的角色图（不限模型），按 SFW / NSFW 分槽保留最多 20 张
   const charPoolRows = db.prepare(
-    `SELECT id, character_id, image_url, local_path, seed, generation_metadata, created_at
+    `SELECT id, character_id, model_key, image_url, local_path, seed, generation_metadata, created_at
      FROM image_generations
      WHERE drama_id = ? AND character_id IS NOT NULL AND status = 'completed'
        AND storyboard_id IS NULL AND deleted_at IS NULL
@@ -205,9 +205,11 @@ function getDrama(db, dramaId, baseUrl) {
     seen.add(src);
     arr.push({
       id: img.id,
+      model_key: img.model_key || null,
       image_url: sanitizeImageUrl(img.image_url),
       local_path: img.local_path || null,
       seed: img.seed ?? null,
+      casting_label: meta.casting_preset_label || null,
       ...(isNsfwSlot ? { target_slot: 'nsfw' } : {}),
       created_at: img.created_at || null,
     });
