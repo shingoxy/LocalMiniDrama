@@ -24,6 +24,13 @@ function listByDramaId(db, dramaId) {
 }
 
 function create(db, log, req) {
+  const { getStorageRoot, validateStoredLocalPath, createPathValidationError } = require('../utils/storagePathGuard');
+  let safeLocalPath = req.local_path ?? null;
+  if (req.local_path !== undefined) {
+    const check = validateStoredLocalPath(req.local_path, getStorageRoot(), { fieldName: 'local_path' });
+    if (!check.ok) throw createPathValidationError(check.error);
+    safeLocalPath = check.value ?? null;
+  }
   const now = new Date().toISOString();
   const episodeId = req.episode_id != null ? Number(req.episode_id) : null;
   const info = db.prepare(
@@ -38,7 +45,7 @@ function create(db, log, req) {
     req.prompt ?? null,
     req.negative_prompt ?? null,
     req.image_url ?? null,
-    req.local_path ?? null,
+    safeLocalPath,
     now,
     now
   );
@@ -77,9 +84,30 @@ function update(db, log, id, updates) {
   if (updates.prompt != null) { set.push('prompt = ?'); params.push(updates.prompt); }
   if (updates.negative_prompt !== undefined) { set.push('negative_prompt = ?'); params.push(updates.negative_prompt); }
   if (updates.image_url != null) { set.push('image_url = ?'); params.push(updates.image_url); }
-  if (updates.local_path !== undefined) { set.push('local_path = ?'); params.push(updates.local_path ?? null); }
-  if (updates.extra_images !== undefined) { set.push('extra_images = ?'); params.push(updates.extra_images ?? null); }
-  if (updates.ref_image !== undefined) { set.push('ref_image = ?'); params.push(updates.ref_image ?? null); }
+  const { getStorageRoot, validateStoredLocalPath, validateExtraImagesInput, createPathValidationError } = require('../utils/storagePathGuard');
+  const storageRoot = getStorageRoot();
+  if (updates.local_path !== undefined) {
+    const check = validateStoredLocalPath(updates.local_path, storageRoot, { fieldName: 'local_path' });
+    if (!check.ok) throw createPathValidationError(check.error);
+    set.push('local_path = ?');
+    params.push(check.value ?? null);
+  }
+  if (updates.extra_images !== undefined) {
+    const check = validateExtraImagesInput(updates.extra_images, storageRoot);
+    if (!check.ok) throw createPathValidationError(check.error);
+    set.push('extra_images = ?');
+    params.push(check.value ?? null);
+  }
+  if (updates.ref_image !== undefined) {
+    const check = validateStoredLocalPath(updates.ref_image, storageRoot, {
+      fieldName: 'ref_image',
+      allowHttpUrl: true,
+      allowStaticPrefix: true,
+    });
+    if (!check.ok) throw createPathValidationError(check.error);
+    set.push('ref_image = ?');
+    params.push(check.value ?? null);
+  }
   if (set.length === 0) return existing;
   params.push(new Date().toISOString(), id);
   db.prepare('UPDATE props SET ' + set.join(', ') + ', updated_at = ? WHERE id = ?').run(...params);
@@ -142,6 +170,17 @@ async function generatePropPromptOnly(db, log, cfg, propId, modelName, style) {
       },
     };
   }
+  // 道具提示词生成时先剔除人像皮肤类画风词，避免诱发人体或皮肤质感
+  const { stripPortraitStyleTokens } = require('./propImageGenerationService');
+  polishCfg = {
+    ...polishCfg,
+    style: {
+      ...(polishCfg.style || {}),
+      default_style_zh: stripPortraitStyleTokens(polishCfg.style?.default_style_zh),
+      default_style_en: stripPortraitStyleTokens(polishCfg.style?.default_style_en),
+      default_style: stripPortraitStyleTokens(polishCfg.style?.default_style),
+    },
+  };
 
   const descText = [
     prop.name ? `道具名称：${prop.name}` : '',
@@ -150,16 +189,22 @@ async function generatePropPromptOnly(db, log, cfg, propId, modelName, style) {
   ].filter(Boolean).join('\n') || prop.name || '';
 
   const systemPrompt = promptI18n.getPropPolishPrompt(polishCfg);
-  const userPrompt = `请为以下道具生成**一段英文**图片提示词。\n**约束**：最终英文中不得出现人名、地名、组织名、台词或任何剧本专有信息（若下列「道具名称/描述」中含此类词，请改写为泛化物体描述）；只写已给出的可见外观信息，不要扩写未提及的细节。\n\n${descText}`;
+  const isEn = promptI18n.isEnglish(polishCfg);
+  const userPrompt = isEn
+    ? `请为以下道具生成**一段英文**孤立静物商品摄影提示词。\n**约束**：最终英文中不得出现人名、地名、组织名、台词或任何剧本专有信息（请改写为泛化物体描述）；只写已给出的可见外观信息；若是衣物/内衣/穿戴类请写为正上方俯拍平铺空衣物，无人穿戴、无假人模特。\n\n${descText}`
+    : `请为以下道具生成**一段中文**孤立静物商品摄影提示词。\n**约束**：最终中文中不得出现人名、地名、组织名、台词或任何剧本专有信息（请改写为泛化物体描述）；只写已给出的可见外观信息；若是衣物/内衣/穿戴类必须写为正上方俯拍平铺空衣物、无人穿戴、无假人模特；不要在末尾堆砌长串「禁止……」否定词清单，也不要写入皮肤/毛孔类词汇。\n\n${descText}`;
 
-  log.info('[道具提示词] 开始生成', { prop_id: propId, name: prop.name });
+  log.info('[道具提示词] 开始生成', { prop_id: propId, name: prop.name, lang: isEn ? 'en' : 'zh' });
 
   let generatedPrompt;
   try {
+    // 道具静物提示词跳过 18+ 成人创作注入，并预留 2048 token 防止高思考强度截断
     generatedPrompt = await aiClient.generateText(db, log, 'text', userPrompt, systemPrompt, {
       scene_key: 'prop_image_polish',
       model: modelName || undefined,
-      max_tokens: 800,
+      dramaId: prop.drama_id,
+      skipContentMode: true,
+      max_tokens: 2048,
     });
   } catch (err) {
     log.error('[道具提示词] 文字AI失败', { error: err.message });
@@ -196,7 +241,7 @@ async function extractPropFromImage(db, log, cfg, propId) {
 
   let description;
   try {
-    description = await generateTextWithVision(db, log, 'text', userPrompt, systemPrompt, imgSrc, { max_tokens: 2000 });
+    description = await generateTextWithVision(db, log, 'text', userPrompt, systemPrompt, imgSrc, { max_tokens: 2000, skipContentMode: true });
   } catch (err) {
     log.error('[extractPropFromImage] AI 调用失败', { propId, error: err.message });
     const errMsg = /image|vision|visual|multimodal/i.test(err.message)

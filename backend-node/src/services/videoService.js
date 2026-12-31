@@ -131,23 +131,23 @@ async function downloadVideoToLocal(storagePath, videoUrl, videoGenId, log, proj
     const ext = (videoUrl.split('?')[0].match(/\.(mp4|webm|mov)$/i) || [])[1] || 'mp4';
     const name = `vg_${videoGenId}_${randomUUID().slice(0, 8)}.${ext}`;
     const filePath = path.join(dir, name);
-    let target = new URL(videoUrl);
-    let res;
-    for (let redirects = 0; redirects <= 5; redirects++) {
-      // Official Veo downloads require authentication; never forward it to a CDN/other host.
-      const headers = target.origin === 'https://generativelanguage.googleapis.com' && config.api_key
-        ? { 'x-goog-api-key': config.api_key } : {};
-      res = await googleProxyService.fetchWithGoogleProxy(
-        target.toString(),
-        { method: 'GET', headers, redirect: 'manual' },
+    const { fetchSafeRemoteUrl } = require('../utils/remoteUrlGuard');
+    // 每跳校验 SSRF 与 DNS，且官方 Veo 鉴权头仅发送给 Google 源站
+    const res = await fetchSafeRemoteUrl(
+      videoUrl,
+      { method: 'GET' },
+      {
+        maxRedirects: 5,
+        timeoutMs: 300000,
         db,
-        { timeoutMs: 300000 }
-      );
-      if (res.status < 300 || res.status >= 400 || !res.headers.get('location')) break;
-      await res.arrayBuffer();
-      target = new URL(res.headers.get('location'), target);
-      if (!['http:', 'https:'].includes(target.protocol)) return null;
-    }
+        useGoogleProxy: true,
+        getHeadersForUrl: (target) => (
+          target.origin === 'https://generativelanguage.googleapis.com' && config.api_key
+            ? { 'x-goog-api-key': config.api_key }
+            : {}
+        ),
+      }
+    );
     if (!res.ok) {
       log.warn('Download video failed', { status: res.status, videoGenId });
       return null;
@@ -344,6 +344,12 @@ async function resumePollForVideoGeneration(db, log, videoGenId) {
   const providerTaskId = row.provider_task_id && String(row.provider_task_id).trim();
   if (!providerTaskId) return;
 
+  if (row.provider === 'local_tela') {
+    const msg = '服务重启前本地 Tela 任务已中断，请重新生成';
+    setVideoGenFailed(db, videoGenId, msg, new Date().toISOString());
+    if (row.task_id) taskService.updateTaskError(db, row.task_id, msg);
+    return;
+  }
   if (row.provider === 'local_comfyui') {
     activeVideoPolls.add(videoGenId);
     try { await require('./hybridVideoService').runLocal(db, log, videoGenId, true); }
@@ -505,6 +511,10 @@ async function processVideoGeneration(db, log, videoGenId) {
   const now = new Date().toISOString();
   try {
     db.prepare('UPDATE video_generations SET status = ?, updated_at = ? WHERE id = ?').run('processing', now, videoGenId);
+    if (row.provider === 'local_tela') {
+      await require('./hybridVideoService').runLocalTela(db, log, videoGenId);
+      return;
+    }
     if (row.provider === 'local_comfyui') {
       await require('./hybridVideoService').runLocal(db, log, videoGenId);
       return;

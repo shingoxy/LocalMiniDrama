@@ -9,6 +9,7 @@ const promptI18n = require('../services/promptI18n');
 const angleService = require('../services/angleService');
 const { buildUniversalSegmentUserPromptBundle } = require('../services/universalSegmentPromptBundle');
 const { normalizeUniversalSegmentShotDurations } = require('../services/universalSegmentDurationNormalize');
+const { resolveEpisodeSourceText } = require('../utils/episodeSourceText');
 
 /** 润色接口：邻镜结构化摘要（含全能片段与其它提示词字段） */
 function formatNeighborShotPolishContext(row) {
@@ -515,7 +516,7 @@ function routes(db, log) {
 
         const polishedPrompt = await aiClient.generateText(
           db, log, 'text', userPromptLines.join('\n'), promptI18n.getImagePolishPrompt(),
-          { scene_key: 'image_polish', max_tokens: 300, temperature: 0.3 }
+          { scene_key: 'image_polish', max_tokens: 300, temperature: 0.3, dramaId }
         );
 
         if (!polishedPrompt || polishedPrompt.trim().length < 10) {
@@ -529,11 +530,12 @@ function routes(db, log) {
         );
         log.info('[分镜] polishPrompt 完成', { id: sbId, len: polished.length, has_prev_continuity: !!prevContinuityState });
 
-        // 异步提取连戏状态快照并保存（不阻塞响应）
+        // 异步提取连戏状态快照并保存（批量润色传 sync_snapshot: true 时等待完成，避免 Unload 前残留后台请求）
+        const syncSnapshot = req.body?.sync_snapshot === true;
         const snapshotPrompt = promptI18n.getContinuitySnapshotPrompt();
         const snapshotUserPrompt = [`PROMPT: ${polished}`, `ASSETS: ${assetNames || 'none'}`].join('\n');
-        aiClient.generateText(db, log, 'text', snapshotUserPrompt, snapshotPrompt, {
-          scene_key: 'image_polish', max_tokens: 200, temperature: 0.1,
+        const snapshotPromise = aiClient.generateText(db, log, 'text', snapshotUserPrompt, snapshotPrompt, {
+          scene_key: 'image_polish', max_tokens: 200, temperature: 0.1, dramaId,
         }).then((snapshotJson) => {
           if (!snapshotJson?.trim()) return;
           const cleaned = snapshotJson.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
@@ -545,6 +547,7 @@ function routes(db, log) {
             log.info('[分镜] polishPrompt 连戏快照已保存', { id: sbId });
           } catch (_) {}
         }).catch(() => {});
+        if (syncSnapshot) await snapshotPromise;
 
         response.success(res, { polished_prompt: polished });
       } catch (err) {
@@ -563,13 +566,16 @@ function routes(db, log) {
           return response.badRequest(res, built.message);
         }
         const { userPrompt, durationLabel, durationSec } = built;
+        const dramaId = built.episodeId != null
+          ? (db.prepare('SELECT drama_id FROM episodes WHERE id = ? AND deleted_at IS NULL').get(built.episodeId)?.drama_id ?? null)
+          : null;
         const out = await aiClient.generateText(
           db,
           log,
           'text',
           userPrompt,
           promptI18n.getUniversalOmniSegmentPrompt(),
-          { scene_key: 'image_polish', max_tokens: 2400, temperature: 0.28 }
+          { scene_key: 'image_polish', max_tokens: 2400, temperature: 0.28, dramaId }
         );
         if (!out || String(out).trim().length < 20) {
           return response.badRequest(res, 'AI 返回内容过短，请检查文本模型配置');
@@ -600,6 +606,9 @@ function routes(db, log) {
         return response.badRequest(res, built.message);
       }
       const { userPrompt, durationLabel, durationSec } = built;
+      const dramaId = built.episodeId != null
+        ? (db.prepare('SELECT drama_id FROM episodes WHERE id = ? AND deleted_at IS NULL').get(built.episodeId)?.drama_id ?? null)
+        : null;
 
       res.status(200);
       res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
@@ -624,6 +633,7 @@ function routes(db, log) {
             max_tokens: 2400,
             temperature: 0.28,
             silence_timeout_ms: 180000,
+            dramaId,
           },
           (delta) => writeNd({ type: 'delta', text: delta })
         );
@@ -673,13 +683,16 @@ function routes(db, log) {
         return response.badRequest(res, built.message);
       }
       const { userPrompt: baseUser, durationLabel, durationSec, episodeId, storyboardNumber } = built;
+      const dramaIdForPrompt = episodeId != null
+        ? (db.prepare('SELECT drama_id FROM episodes WHERE id = ? AND deleted_at IS NULL').get(episodeId)?.drama_id ?? null)
+        : null;
 
       let scriptText = '';
       try {
         const ep = db
-          .prepare('SELECT script_content, title FROM episodes WHERE id = ? AND deleted_at IS NULL')
+          .prepare('SELECT description, script_content FROM episodes WHERE id = ? AND deleted_at IS NULL')
           .get(episodeId);
-        scriptText = (ep?.script_content && String(ep.script_content).trim()) || '';
+        scriptText = resolveEpisodeSourceText(ep);
       } catch (_) {}
 
       let prevRow = null;
@@ -746,6 +759,7 @@ function routes(db, log) {
             max_tokens: 4096,
             temperature: 0.52,
             silence_timeout_ms: 180000,
+            dramaId: dramaIdForPrompt,
           },
           (delta) => writeNd({ type: 'delta', text: delta })
         );
@@ -827,9 +841,9 @@ function routes(db, log) {
       let scriptText = '';
       try {
         const ep = db
-          .prepare('SELECT script_content FROM episodes WHERE id = ? AND deleted_at IS NULL')
+          .prepare('SELECT description, script_content FROM episodes WHERE id = ? AND deleted_at IS NULL')
           .get(sbRow.episode_id);
-        scriptText = (ep?.script_content && String(ep.script_content).trim()) || '';
+        scriptText = resolveEpisodeSourceText(ep);
       } catch (_) {}
 
       let prevRow = null;
@@ -1003,6 +1017,7 @@ function routes(db, log) {
             max_tokens: 3600,
             temperature: 0.28,
             silence_timeout_ms: 180000,
+            dramaId,
           },
           (delta) => writeNd({ type: 'delta', text: delta })
         );

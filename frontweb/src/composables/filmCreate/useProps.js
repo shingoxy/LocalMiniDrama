@@ -71,6 +71,12 @@ export function useProps(deps) {
     isEpisodeExtractRunning(genStore, dramaId.value, currentEpisodeId.value, GEN_RESOURCE.EXTRACT_PROPS)
   )
   const generatingPropIds = reactive(new Set())
+  const batchPropPromptRunning = ref(false)
+  const batchPropPromptStopping = ref(false)
+  const batchPropPromptProgress = ref({ current: 0, total: 0, failed: 0 })
+  const batchPropImageRunning = ref(false)
+  const batchPropImageStopping = ref(false)
+  const batchPropImageProgress = ref({ current: 0, total: 0, failed: 0, label: '' })
 
   // ── 道具库状态 ────────────────────────────────────────
   const showPropLibrary = ref(false)
@@ -295,7 +301,59 @@ export function useProps(deps) {
     }
   }
 
-  async function onGeneratePropImage(prop, useQuadGrid = false) {
+  async function onBatchGeneratePropPrompts({ forceAll = false, silent = false } = {}) {
+    if (batchPropPromptRunning.value) return { ok: false, skipped: true }
+    const list = store.props ?? store.currentEpisode?.props ?? store.drama?.props ?? []
+    if (!list.length) {
+      if (!silent) ElMessage.info('暂无道具')
+      return { ok: true, total: 0, failed: 0 }
+    }
+    let todo = forceAll ? [...list] : list.filter((p) => !String(p.prompt || '').trim())
+    if (!todo.length && !silent) {
+      try {
+        await ElMessageBox.confirm(
+          `全部 ${list.length} 个道具均已有提示词，是否全部重新生成？`,
+          '批量生成道具提示词',
+          { confirmButtonText: '重新生成', cancelButtonText: '取消', type: 'info' }
+        )
+        todo = [...list]
+      } catch {
+        return { ok: true, cancelled: true, total: 0, failed: 0 }
+      }
+    }
+    if (!todo.length) return { ok: true, total: 0, failed: 0 }
+
+    batchPropPromptRunning.value = true
+    batchPropPromptStopping.value = false
+    batchPropPromptProgress.value = { current: 0, total: todo.length, failed: 0 }
+    let failed = 0
+    let current = 0
+    try {
+      for (const p of todo) {
+        if (batchPropPromptStopping.value) break
+        try {
+          await propAPI.generatePrompt(p.id, undefined, getSelectedStyle())
+        } catch (e) {
+          failed++
+          if (!silent) ElMessage.error(`道具「${p.name || p.id}」提示词失败：${e.message || e}`)
+        }
+        current++
+        batchPropPromptProgress.value = { current, total: todo.length, failed }
+      }
+      await loadDrama()
+      if (!silent) {
+        if (batchPropPromptStopping.value) ElMessage.info('批量生成道具提示词已停止')
+        else if (failed === 0) ElMessage.success(`道具提示词已生成（共 ${current} 个）`)
+        else ElMessage.warning(`道具提示词完成 ${current - failed}/${todo.length} 个，失败 ${failed} 个`)
+      }
+      return { ok: failed === 0, total: todo.length, current, failed, stopped: batchPropPromptStopping.value }
+    } finally {
+      batchPropPromptRunning.value = false
+      batchPropPromptStopping.value = false
+    }
+  }
+
+  async function onGeneratePropImage(prop, useQuadGrid = false, { silent = false } = {}) {
     prop.errorMsg = ''
     prop.error_msg = ''
     const meta = buildPropImageMeta(prop)
@@ -310,7 +368,7 @@ export function useProps(deps) {
           prop.errorMsg = pollRes.error || '生成失败'
         } else if (pollRes?.status === 'completed') {
           await loadDrama()
-          ElMessage.success(pollRes.result?.result_usage === 'candidate' ? '道具候选已生成，请预览后选用' : '道具图片已生成')
+          if (!silent) ElMessage.success(pollRes.result?.result_usage === 'candidate' ? '道具候选已生成，请预览后选用' : '道具图片已生成')
         }
       } else {
         await loadDrama()
@@ -319,15 +377,68 @@ export function useProps(deps) {
           const p = list.find((x) => Number(x.id) === Number(prop.id))
           return !!(p && (p.image_url || p.local_path))
         })
-        ElMessage.success('道具图片已生成')
+        if (!silent) ElMessage.success('道具图片已生成')
       }
+      return { ok: !prop.errorMsg }
     } catch (e) {
       console.error(e)
       prop.errorMsg = e.message || '生成失败'
-      ElMessage.error(e.message || '提交失败')
+      if (!silent) ElMessage.error(e.message || '提交失败')
+      return { ok: false, error: prop.errorMsg }
     } finally {
       generatingPropIds.delete(prop.id)
       genStore.markDone(meta)
+    }
+  }
+
+  // 串行逐个生成道具图，便于 ComfyUI 自动排队且不争抢显存
+  async function onBatchGenerateAllPropImages(useQuadGrid = false, { forceAll = false, silent = false } = {}) {
+    if (batchPropImageRunning.value) return { ok: false, skipped: true }
+    const list = store.props ?? store.currentEpisode?.props ?? store.drama?.props ?? []
+    if (!list.length) {
+      if (!silent) ElMessage.info('暂无道具')
+      return { ok: true, total: 0, current: 0, failed: 0 }
+    }
+    let todo = forceAll ? [...list] : list.filter((p) => !hasAssetImage(p))
+    if (!todo.length) {
+      if (silent) return { ok: true, total: 0, current: 0, failed: 0 }
+      try {
+        await ElMessageBox.confirm(
+          `当前全部 ${list.length} 个道具均已有图片，是否全部重新生成？`,
+          '一键生成全部道具图',
+          { confirmButtonText: '全部重新生成', cancelButtonText: '取消', type: 'info' }
+        )
+        todo = [...list]
+      } catch {
+        return { ok: true, cancelled: true, total: 0, current: 0, failed: 0 }
+      }
+    }
+    if (!todo.length) return { ok: true, total: 0, current: 0, failed: 0 }
+
+    batchPropImageRunning.value = true
+    batchPropImageStopping.value = false
+    batchPropImageProgress.value = { current: 0, total: todo.length, failed: 0, label: '' }
+    let failed = 0
+    let current = 0
+    try {
+      for (const p of todo) {
+        if (batchPropImageStopping.value) break
+        batchPropImageProgress.value = { current, total: todo.length, failed, label: p.name || String(p.id) }
+        const res = await onGeneratePropImage(p, !!useQuadGrid, { silent: true })
+        if (!res?.ok) failed++
+        current++
+        batchPropImageProgress.value = { current, total: todo.length, failed, label: p.name || String(p.id) }
+      }
+      await loadDrama()
+      if (!silent) {
+        if (batchPropImageStopping.value) ElMessage.info('一键生成全部道具图已停止')
+        else if (failed === 0) ElMessage.success(`全部道具图生成完成（共 ${current} 张）`)
+        else ElMessage.warning(`道具图完成 ${current - failed}/${todo.length} 张，失败 ${failed} 张`)
+      }
+      return { ok: failed === 0, total: todo.length, current, failed, stopped: batchPropImageStopping.value }
+    } finally {
+      batchPropImageRunning.value = false
+      batchPropImageStopping.value = false
     }
   }
 
@@ -628,6 +739,14 @@ export function useProps(deps) {
     onClosePropDialog,
     onDeleteProp,
     onGeneratePropImage,
+    batchPropPromptRunning,
+    batchPropPromptStopping,
+    batchPropPromptProgress,
+    onBatchGeneratePropPrompts,
+    batchPropImageRunning,
+    batchPropImageStopping,
+    batchPropImageProgress,
+    onBatchGenerateAllPropImages,
     loadPropLibraryList,
     debouncedLoadPropLibrary,
     loadDramaAllPropList,

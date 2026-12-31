@@ -217,11 +217,13 @@ async function buildQuadGridPrompt(db, log, cfg, storyboardId, model) {
     framePromptService.generateSingleFrameExported(db, log, cfg, sbKey2, scene, characterNames, model || undefined, 'key'),
     framePromptService.generateSingleFrameExported(db, log, cfg, sbLast, scene, characterNames, model || undefined, 'last'),
   ]);
-  log.info('[四宫格] 4帧提示词生成完成', { storyboard_id: storyboardId });
-  log.info('[四宫格] first.prompt:\n' + first.prompt);
-  log.info('[四宫格] key1.prompt:\n' + key1.prompt);
-  log.info('[四宫格] key2.prompt:\n' + key2.prompt);
-  log.info('[四宫格] last.prompt:\n' + last.prompt);
+  log.info('[四宫格] 4帧提示词生成完成', {
+    storyboard_id: storyboardId,
+    first_len: String(first?.prompt || '').length,
+    key1_len: String(key1?.prompt || '').length,
+    key2_len: String(key2?.prompt || '').length,
+    last_len: String(last?.prompt || '').length,
+  });
 
   const rawStyle = (cfg?.style?.default_style_en || cfg?.style?.default_style || '').toString().trim();
   const styleZhGrid = (cfg?.style?.default_style_zh || '').toString().trim();
@@ -244,7 +246,7 @@ BOTTOM ROW (left to right):
 
 CRITICAL LAYOUT RULES: The image MUST be divided into 4 equal quadrants in a 2x2 grid. Do NOT arrange panels in a single strip. Do NOT add any black or dark borders/frames around the panels. Each panel is self-contained with consistent character appearance and art style. The camera angle MUST visually differ between panels as specified above.`;
   const quadPrompt = (styleHeadGrid ? `${styleHeadGrid}\n\n` : '') + quadCore;
-  log.info('[四宫格] FINAL IMAGE PROMPT (发送给图片AI):\n' + quadPrompt);
+  log.info('[四宫格] FINAL IMAGE PROMPT 已拼装', { storyboard_id: storyboardId, prompt_len: quadPrompt.length });
   return quadPrompt;
 }
 
@@ -282,8 +284,10 @@ async function buildNineGridPrompt(db, log, cfg, storyboardId, model) {
       framePromptService.generateSingleFrameExported(db, log, cfg, sbv, scene, characterNames, model || undefined, frameKinds[i])
     )
   );
-  log.info('[九宫格] 9帧提示词生成完成', { storyboard_id: storyboardId });
-  frames.forEach((f, i) => log.info(`[九宫格] panel${i}.prompt:\n` + f.prompt));
+  log.info('[九宫格] 9帧提示词生成完成', {
+    storyboard_id: storyboardId,
+    panel_lens: frames.map((f) => String(f?.prompt || '').length),
+  });
 
   const rawStyle = (cfg?.style?.default_style_en || cfg?.style?.default_style || '').toString().trim();
   const styleZhGrid = (cfg?.style?.default_style_zh || '').toString().trim();
@@ -313,7 +317,7 @@ ${rowBlocks}
 
 CRITICAL LAYOUT RULES: The image MUST be divided into 9 equal cells in a 3×3 grid. Do NOT arrange panels in a single strip. Do NOT add any borders or frames. Each panel is self-contained with consistent character appearance and art style. The camera angle MUST visually differ between panels as specified above.`;
   const ninePrompt = (styleHeadGrid ? `${styleHeadGrid}\n\n` : '') + nineCore;
-  log.info('[九宫格] FINAL IMAGE PROMPT (发送给图片AI):\n' + ninePrompt);
+  log.info('[九宫格] FINAL IMAGE PROMPT 已拼装', { storyboard_id: storyboardId, prompt_len: ninePrompt.length });
   return ninePrompt;
 }
 
@@ -589,9 +593,10 @@ function create(db, log, req) {
   );
   const imageGenId = info.lastInsertRowid;
   if (!imageGenId) throw new Error('insert failed');
+  const skipAiPolish = req.skip_ai_polish === true || req.skip_ai_polish === 1 || req.skip_ai_polish === 'true';
   localImages.record(db, imageGenId, prepared);
   setImmediate(() => {
-    processImageGeneration(db, log, imageGenId);
+    processImageGeneration(db, log, imageGenId, { skipAiPolish });
   });
   return { id: imageGenId, task_id: taskId, status: 'pending', ...getById(db, imageGenId) };
 }
@@ -599,7 +604,7 @@ function create(db, log, req) {
 /**
  * 异步处理图片生成：与 Go ProcessImageGeneration 对齐，调用图生 API 并更新记录与任务
  */
-async function processImageGeneration(db, log, imageGenId) {
+async function processImageGeneration(db, log, imageGenId, opts = {}) {
   const t0 = Date.now();
   const elapsed = () => `${Date.now() - t0}ms`;
 
@@ -805,7 +810,7 @@ async function processImageGeneration(db, log, imageGenId) {
 
     // 尾帧可能已注入首帧站位锁参考，仍需合并当前勾选的角色/场景/道具参考图
     if (row.storyboard_id) {
-      const sb = db.prepare('SELECT scene_id, characters, angle_s, shot_type FROM storyboards WHERE id = ? AND deleted_at IS NULL').get(row.storyboard_id);
+      const sb = db.prepare('SELECT scene_id, characters, angle_s, shot_type, polished_prompt, image_prompt, action, result, atmosphere FROM storyboards WHERE id = ? AND deleted_at IS NULL').get(row.storyboard_id);
       if (sb) {
         const refs = [];
         const refLabels = [];
@@ -852,13 +857,17 @@ async function processImageGeneration(db, log, imageGenId) {
           }
         }
         if (charListParsed && charListParsed.length) {
+          const useNsfwCharRef = require('./localImageService').isStoryboardNsfw(db, sb, row, {});
           for (const item of charListParsed) {
             if (!imageClient.canAddStoryboardCharacterRef(refLabels, refLimits)) break;
             const cid = typeof item === 'object' && item != null ? item.id : item;
-            const c = db.prepare('SELECT image_url, local_path, name FROM characters WHERE id = ? AND deleted_at IS NULL').get(Number(cid));
+            const c = db.prepare('SELECT image_url, local_path, nsfw_image_url, nsfw_local_path, name FROM characters WHERE id = ? AND deleted_at IS NULL').get(Number(cid));
             if (!c) continue;
-            // 优先使用 characters 表当前主图（image_url / local_path），只有当前字段为空才降级使用历史 quad_panel_1 面板
-            let charRef = c.local_path || c.image_url;
+            // adult 模式下若分镜属于 NSFW 剧情且角色已有绑定 NSFW 图，则优先引用 NSFW 参考图
+            let charRef = (useNsfwCharRef && (c.nsfw_local_path || c.nsfw_image_url))
+              ? (c.nsfw_local_path || c.nsfw_image_url)
+              : (c.local_path || c.image_url);
+            const usedNsfw = !!(useNsfwCharRef && (c.nsfw_local_path || c.nsfw_image_url));
             let isPanel = false;
             if (!charRef) {
               const charPanel = db.prepare(
@@ -873,7 +882,7 @@ async function processImageGeneration(db, log, imageGenId) {
             }
             if (charRef) {
               refs.push(charRef);
-              refLabels.push(`Image ${refs.length}: character appearance reference for "${c.name || 'character'}"${isPanel ? ' (front full-body view from history panel)' : ' (current character image)'}`);
+              refLabels.push(`Image ${refs.length}: ${usedNsfw ? 'adult character reference' : 'character appearance reference'} for "${c.name || 'character'}"${usedNsfw ? ' (bound NSFW character image)' : isPanel ? ' (front full-body view from history panel)' : ' (current character image)'}`);
             }
           }
         }
@@ -1197,8 +1206,13 @@ async function processImageGeneration(db, log, imageGenId) {
         }
         const skipAIPolishForFrame = isFrameSpecial;
 
+        const skipByRequest = opts?.skipAiPolish === true;
+        if (skipByRequest) {
+          log.info('[图生] Step3.5 请求开启 skip_ai_polish，跳过文字 AI 润色与连戏快照', { id: imageGenId, elapsed: elapsed() });
+        }
+
         // 只要系统中有任意可用的文本模型配置，均执行优化（image_polish 专用映射为可选增强）
-        const anyTextConfig = !alreadyPolished && !skipAIPolishForFrame && db.prepare(
+        const anyTextConfig = !skipByRequest && !alreadyPolished && !skipAIPolishForFrame && db.prepare(
           "SELECT id FROM ai_service_configs WHERE service_type = 'text' AND deleted_at IS NULL LIMIT 1"
         ).get();
         if (anyTextConfig) {
@@ -1268,6 +1282,7 @@ async function processImageGeneration(db, log, imageGenId) {
             scene_key: 'image_polish',
             max_tokens: 300,
             temperature: 0.3,
+            dramaId: row.drama_id ?? null,
           });
           if (polishedPrompt && polishedPrompt.trim().length > 10) {
             finalPrompt = polishedPrompt.trim();
@@ -1301,6 +1316,7 @@ async function processImageGeneration(db, log, imageGenId) {
                 scene_key: 'image_polish',
                 max_tokens: 200,
                 temperature: 0.1,
+                dramaId: row.drama_id ?? null,
               }).then((snapshotJson) => {
                 if (!snapshotJson?.trim()) return;
                 // 清理可能的 markdown 代码块包裹
@@ -1604,6 +1620,13 @@ function getBackgroundsForEpisode(db, episodeId) {
 }
 
 function upload(db, log, req) {
+  const { getStorageRoot, validateStoredLocalPath, createPathValidationError } = require('../utils/storagePathGuard');
+  let safeLocalPath = req.local_path ?? null;
+  if (req.local_path !== undefined) {
+    const check = validateStoredLocalPath(req.local_path, getStorageRoot(), { fieldName: 'local_path' });
+    if (!check.ok) throw createPathValidationError(check.error);
+    safeLocalPath = check.value ?? null;
+  }
   const now = new Date().toISOString();
   const frameType = req.frame_type ?? null;
   const info = db.prepare(
@@ -1615,7 +1638,7 @@ function upload(db, log, req) {
     'upload',
     req.prompt || '',
     req.image_url || '',
-    req.local_path ?? null,
+    safeLocalPath,
     frameType,
     now,
     now

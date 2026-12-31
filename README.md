@@ -16,15 +16,16 @@
 
 | 制作环节 | 功能 |
 | --- | --- |
-| 剧本与项目 | 项目、剧集管理，剧本生成与编辑，角色、场景、道具提取；新项目默认中文分镜，成片语言随提示词 |
+| 剧本与项目 | 项目列表分页、剧集管理，剧本生成与编辑；全剧角色库分片/两阶段提取（默认保留已有手工字段与别名），统一剧集正文入口，场景、道具提取；小说导入支持最多 500 章（磁盘暂存与扩展名过滤）；新项目默认中文分镜，成片语言随提示词 |
 | 视觉资产 | 角色图、场景图、道具图、分镜图、参考帧、素材库 |
 | Storyboard | 列表与画布，经典分镜与全能分镜，提示词编辑、批量生成 |
 | AI Provider | 沿用现有文本、图片、视频接口；支持 DeepSeek、Seedream、Seedance、Kling、Google Gemini（含默认代理约束、在线拉取模型与 Omni Flash 视频）等配置与协议 |
 | 混合视频 | 每个 Shot 单独选模型，项目默认、整集与多选批量设置，按 Shot 路由生成 |
-| 本地 H3 | 默认 LightX2V 四步加速，直接连接现有 ComfyUI，首帧 / 首尾帧输入，Queue / Progress / History / Cancel，长任务跟踪与 MP4 自动预览 |
-| 本地图片 | 可选 Qwen-Image 2.1，人物、场景、道具、首尾帧候选，历史、自动预览、选用与任务恢复；[使用说明](docs/local-images.md) |
+| 本地 H3 | 默认通过本机 **Tela MiniMax H3**（`local:tela-minimax-h3`，独立 `tela.exe` 子进程，4 步 LightX2V + 可配置 LoRA）快速出片；保留本机 **ComfyUI MiniMax H3**（`local:minimax-h3`）可选 |
+| 本地图片 | 默认使用本机 **Krea 2**（`local:krea2`，`moodyKrea2Mix_v3-Global-FP8.safetensors`，经 ComfyUI 执行）；保留 **Qwen-Image 2.1**（`local:qwen-image-2.1`）可选；[使用说明](docs/local-images.md) |
 | Prompt Adapter | Universal Shot Intent，DeepSeek 转换 H3 Prompt，缓存与手工编辑保护 |
 | 成本管理 | 模型价格、月费分摊、重试预算、本机耗时、电费、单集与整季预测 |
+| 日志与安全 | 右下角实时后台日志与活跃任务抽屉（接口限本机前端访问）；素材目录边界校验、远程下载逐跳重定向与 DNS SSRF 防护、AI 配置响应密钥全量脱敏与留空保留 |
 | 最终合成 | 复用已有 FFmpeg Pipeline、字幕、音频、水印与视频合成 |
 
 云模型列表来自当前启用的 AI 配置，实际可用模型及权限以账户和 Provider 为准。关闭或删除某个配置会使引用它的 Shot 报错，需要手动重新选择。
@@ -56,8 +57,8 @@ Node Backend 直接使用 ComfyUI API，无额外 Worker。模型选择、Prompt
 | --- | --- |
 | Web | Vue 3、Vite、Element Plus、Pinia、Vue Flow |
 | Backend | Node.js、Express、better-sqlite3、SQLite |
-| Local Image | 现有 ComfyUI API、Qwen-Image 2.1 文生图 / 参考图编辑 Workflow |
-| Local Video | 现有 ComfyUI API、MiniMax H3 Workflow |
+| Local Image | 现有 ComfyUI API、Krea 2（默认）/ Qwen-Image 2.1 文生图与参考图编辑 Workflow |
+| Local Video | 独立 Tela CLI（默认 `local:tela-minimax-h3`）与现有 ComfyUI MiniMax H3 Workflow（可选 `local:minimax-h3`） |
 | Media | FFmpeg / ffprobe、现有本地存储与 `/static` |
 | Desktop | 原有 Electron 项目；桌面安装包仍需单独构建与验证 |
 | Tests | Node.js 内置 Test Runner，云视频 Provider 使用 Mock |
@@ -99,7 +100,7 @@ Backend 启动时自动应用 migration。更新前备份 SQLite、素材与私�
 
 - H3 自动优化需要一个启用的 DeepSeek 文本配置。优先使用默认 DeepSeek，否则使用启用的 DeepSeek 配置。
 - 视频下拉框自动列出启用的视频配置中的模型，例如 Seedance 2.0 Fast、Seedance 2.5、Kling 与其他现有模型。
-- Local MiniMax H3 固定作为本地选项，不要求创建云视频 API Key。
+- Local MiniMax H3（默认 **Tela MiniMax H3** `local:tela-minimax-h3`，可选 **ComfyUI MiniMax H3** `local:minimax-h3`）固定作为本地选项，不要求创建云视频 API Key。未保存过视频模型选择的旧项目会自动走 `local:tela-minimax-h3`。
 - 具体云协议仍由现有 Provider 实现处理，配置说明见 [AI 配置指南](docs/configuration.md)。该指南中的账户信息以 Provider 当前说明为准。
 
 ### Google AI Studio / Gemini 配置与代理约束
@@ -108,22 +109,24 @@ Backend 启动时自动应用 migration。更新前备份 SQLite、素材与私�
 - **在线拉取可用模型**：在配置编辑弹窗点击「拉取在线模型」（`POST /api/v1/ai-configs/fetch-models`），调用 Google `/v1beta/models`（按文本 / 图片 / 视频推荐筛选）或 OpenAI 兼容 `/models`，支持替换或追加到模型列表。
 - **Google 视频生成（Gemini Omni Flash）**：AI Studio 旧版 Veo 预览模型停服后，Google 视频默认模型为 `gemini-omni-1.1-flash`（同时预置 `gemini-omni-1.2-flash`），走 Interactions API（`POST /v1beta/interactions`），支持文生视频、首帧、首尾帧过渡（`3s–10s`）与多参考图（最多 6 张，`3s–15s`），兼容异步轮询与内联 base64 视频自动落盘为本地 MP4；显式指定 `veo-*` 时保留旧 `:predictLongRunning` 通道以兼容中转/旧测试。官方 Omni Flash 仅对 **Paid Tier** 开放。
 
-## Qwen-Image 2.1 本地生图
+## 本地生图（默认 Krea 2 / 可选 Qwen-Image 2.1）
 
-人物、场景、道具、首帧、尾帧和通用生图均默认使用本地 **Qwen-Image 2.1**。选择优先级为 **本次请求 > 项目对应用途默认 > 本地 Qwen**；云端图片模型需要手动选择，也可保存为项目默认。Flux 选项及模板已移除，原有图片历史保留；旧 Flux 配置会提示重新选择模型。
+人物、场景、道具、首帧、尾帧和通用生图均默认使用本地 **Krea 2**（`local:krea2`，底模 `moodyKrea2Mix_v3-Global-FP8.safetensors`），同时保留 **Qwen-Image 2.1**（`local:qwen-image-2.1`）可在下拉框中按用途切换。选择优先级为 **本次请求 > 项目对应用途默认 > 本地 Krea 2**；云端图片模型需要手动选择，也可保存为项目默认。未保存过图片模型选择的旧项目，下次生成会自动走 `local:krea2`。Flux 选项及模板已移除，原有图片历史保留；旧 Flux 配置会提示重新选择模型。
 
-1. 在页面顶部打开 **图片模型与本地素材**，设置与 H3 共用的 ComfyUI 地址，点击 **检查连接与工作流**。
+1. 在页面顶部打开 **图片模型与本地素材**，设置 ComfyUI 地址（Krea 2 与 Qwen 2.1 仍依赖本机 ComfyUI 后台在线），点击 **检查连接与工作流**。
 2. 按用途选择模型，可填写本地尺寸、Seed、参考图片；人物 LoRA 默认关闭。点击 **保存项目默认** 后，后续请求使用该用途的设置。
 3. 使用原有角色、场景、道具或分镜生图按钮提交；列表、画布和一键流程共用本地任务入口。
 4. 完成后查看候选预览，点击 **选用** 才更新主图或首尾帧绑定。已有主图继续保留，候选不会自动成为后续生成的参考素材。
 
-Qwen 自动模式在有参考图时使用编辑工作流，否则使用文生图。参考图最多六张，默认尺寸为 1024×1024，宽高需为 32 的倍数；尾帧编辑继承首帧实际尺寸。一键连续生成首尾帧时，可以使用刚完成的首帧候选生成尾帧，无须先覆盖已选主图。文生图、编辑模板和完整操作说明见 [本地图片说明](docs/local-images.md)。
+Krea 2（`krea2_t2i` / `krea2_edit`，多参考基于 `FL_KreaReference`）与 Qwen 2.1 自动模式均在有参考图时使用编辑工作流，否则使用文生图。参考图最多六张，默认尺寸为 1024×1024，宽高需为 32 的倍数；尾帧编辑继承首帧实际尺寸。一键连续生成首尾帧时，可以使用刚完成的首帧候选生成尾帧，无须先覆盖已选主图。模板与完整操作说明见 [本地图片说明](docs/local-images.md)。
 
 新项目的一键全流程默认分镜语言为 **中文**，成片语言为 **随提示词**；已有项目的显式语言设置继续生效。本地生图不要求云端图片 Key，提示词优化仍可能使用已配置的云端文本服务。
 
-## ComfyUI + MiniMax H3
+## 本地 MiniMax H3 视频（默认 Tela H3 / 可选 ComfyUI H3）
 
-使用已经可以运行的 ComfyUI Desktop 和 H3 Workflow。Storyboard 页顶部打开 **ComfyUI / Cost Settings** 设置地址，默认 `http://127.0.0.1:8188`；Desktop 使用其他端口时填写实际地址，例如 `http://127.0.0.1:8000`。**Test Connection** 检查服务与模板所需节点，不生成视频。
+默认本地视频后端为独立 CLI **Tela MiniMax H3**（`local:tela-minimax-h3`，调用本机 `tela.exe`），默认开启 4 步 LightX2V 加速；在 **ComfyUI / Tela / Cost Settings** 中可配置默认底模、采样参数与 LoRA 列表（开关、强度与 `branch / fold / auto / ref` 模式，或一键切到 20 步无蒸馏）。Tela H3 不依赖 ComfyUI 在线；若 ComfyUI 同时运行，启动 Tela 前后端会先等 ComfyUI 队列空闲并请求 `/free` 释放显存。
+
+同时保留原有 **ComfyUI + MiniMax H3**（`local:minimax-h3`）作为可选本地模型。Storyboard 页顶部打开 **ComfyUI / Cost Settings** 设置地址，默认 `http://127.0.0.1:8188`；Desktop 使用其他端口时填写实际地址，例如 `http://127.0.0.1:8000`。**Test Connection** 检查服务与模板所需节点，不生成视频。
 
 只有首帧时使用 **I2VA**；同时提供首尾帧时使用 **FL2VA**，两种模式均由图像与 Prompt 生成带原生音频的 H3 视频。默认 5 秒输入、24 FPS。帧数沿用源 Workflow 的公式，5 秒请求产生 124 帧，实际时长约 5.17 秒，以 ffprobe 结果为准。
 
@@ -214,6 +217,13 @@ SQLite、图片、视频和项目数据存储在配置指定的本机目录。Lo
 
 私有 API Key、数据库、素材、日志与 `.local` 备份不应提交到 Git。Google 代理的用户名与密码同样仅保存在本机 SQLite（`global_settings`）中、不会提交到 Git，接口不回传明文，后端日志通过 `redactSecrets` 自动脱敏。Workflow 模板不包含原私人 Prompt 或 API Key，但保留源 Workflow 的模型与 LoRA 名称。更新、迁移前请备份数据库、storage 与私有配置。
 
+本地安全边界已统一加固：
+
+- **素材目录边界校验**：本地文件读取与 `local_path` 等路径字段写入均限制在配置的 `storage` 目录内，拒绝绝对路径、`..` 路径穿越、同前缀目录绕过与目录外符号链接。
+- **远程下载 SSRF 防护**：远程图片/视频下载、图床探活与参考图拉取统一禁用自动重定向，逐跳重新校验目标主机与 DNS 解析结果并拦截内网、回环及云元数据地址；AI 配置测试、模型拉取与代理转发在复用已保存密钥时校验 `base_url` 同源 `origin`，ComfyUI 地址拒绝路径参数、云元数据与本服务自身端口。
+- **密钥脱敏与保留**：AI 配置响应不返回明文 `api_key` 及可灵/火山内嵌密钥字段（改为返回 `has_*` 状态），编辑留空保存（或传 `settings: null` 且未带 `clear_*` 标志）会保留原有密钥；日志脱敏集合启动时自动注册全部已保存密钥。
+- **日志接口与输出收敛**：`GET /api/v1/logs` 与 `POST /api/v1/logs/clear` 仅限本机回环前端页面访问（校验 `X-LocalMiniDrama-UI` 请求头与来源）；四宫格/九宫格日志仅记录长度元信息，不写入完整提示词；角色提取诊断文件落盘前自动经过 `redactSecrets` 脱敏。
+
 ## Troubleshooting
 
 | 现象 | 处理方式 |
@@ -272,6 +282,8 @@ npm run build
 2026-11-20：新增 Google 代理约束、在线模型拉取与 Gemini Omni Flash 视频支持后，后端 159 项、前端 31 项测试通过，前端生产构建成功；本轮测试均基于本地 Mock，未调用真实收费云端视频 API。
 
 2026-12-11：精选上游修复后，后端 233 项测试中 231 项通过、2 项 POSIX FIFO 测试在 Windows 跳过，另有跨平台异步读取测试通过；前端 39 项通过，生产构建成功。本轮使用离线测试与本地假服务，未启动真实 GPU 或云端生成，未对生产数据库执行迁移。
+
+2026-12-31：完成本地安全加固（素材目录边界、逐跳 SSRF/DNS 防护、AI 配置密钥全量脱敏与留空保留、日志接口限本机访问与提示词/诊断收敛）、Tela H3 / Krea 2 本地默认架构、全剧角色提取默认保留已有字段、大文件磁盘导入过滤与项目列表分页后，后端 306 项测试中 304 项通过、0 项失败、2 项在 Windows 跳过，前端 46 项测试全部通过，`frontweb` 生产构建成功（`vite build`）。本轮均基于本地离线单测与 Mock，未执行实机 GPU 生成、真实云端计费调用或浏览器端到端手工联调。
 
 ## Acknowledgements & License
 

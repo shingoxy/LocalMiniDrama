@@ -8,8 +8,8 @@ export const characterAPI = {
   generateImage(characterId, model, style, imageOptions = {}) {
     return request.post(`/characters/${characterId}/generate-image`, withImageOptions({ model, style, ...imageOptions }, 'character'))
   },
-  generatePrompt(characterId, model, style) {
-    return request.post(`/characters/${characterId}/generate-prompt`, { model, style })
+  generatePrompt(characterId, model, style, options = {}) {
+    return request.post(`/characters/${characterId}/generate-prompt`, { model, style, ...options })
   },
   batchGenerateImages(characterIds, model, style, imageOptions = {}) {
     return request.post('/characters/batch-generate-images', withImageOptions({

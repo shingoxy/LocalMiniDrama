@@ -32,3 +32,12 @@ export const googleProxyAPI = {
     return request.post('/settings/google-proxy/test', data)
   },
 }
+
+export const contentModeAPI = {
+  get() {
+    return request.get('/settings/content-mode')
+  },
+  update(data) {
+    return request.put('/settings/content-mode', data)
+  },
+}

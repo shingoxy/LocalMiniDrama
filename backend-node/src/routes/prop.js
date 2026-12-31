@@ -17,6 +17,7 @@ function createProp(db, log) {
       const prop = propService.create(db, log, body);
       response.created(res, prop);
     } catch (err) {
+      if (err.statusCode === 400) return response.badRequest(res, err.message);
       log.errorw('Create prop failed', { error: err.message });
       response.internalError(res, '创建失败');
     }
@@ -27,9 +28,15 @@ function updateProp(db, log) {
   return (req, res) => {
     const id = parseInt(req.params.id, 10);
     if (isNaN(id)) return response.badRequest(res, '无效的ID');
-    const prop = propService.update(db, log, id, req.body || {});
-    if (!prop) return response.notFound(res, '道具不存在');
-    response.success(res, prop);
+    try {
+      const prop = propService.update(db, log, id, req.body || {});
+      if (!prop) return response.notFound(res, '道具不存在');
+      response.success(res, prop);
+    } catch (err) {
+      if (err.statusCode === 400) return response.badRequest(res, err.message);
+      log.errorw('Update prop failed', { error: err.message });
+      response.internalError(res, '更新失败');
+    }
   };
 }
 

@@ -4,15 +4,19 @@ const path = require('path');
 const https = require('https');
 const http = require('http');
 const { randomUUID } = require('crypto');
+const { resolveStorageInputToFile } = require('../utils/storagePathGuard');
+const { assertSafeRemoteUrl } = require('../utils/remoteUrlGuard');
 
 /**
  * 用 Node.js 原生 http/https 模块下载 URL 到 Buffer。
- * 比 native fetch 在 Electron 打包环境中更可靠，支持自动跟随 301/302 重定向（最多 5 次）。
+ * 比 native fetch 在 Electron 打包环境中更可靠，每跳均执行 SSRF/DNS 校验（最多 5 次重定向）。
  */
-function downloadBufferViaNodeHttp(url, timeoutMs = 30000, redirectCount = 0) {
+async function downloadBufferViaNodeHttp(url, timeoutMs = 30000, redirectCount = 0) {
+  if (redirectCount > 5) throw new Error('Too many redirects');
+  // 每跳都先解析 DNS 并拦截内网/回环/元数据地址，防止 3xx 跳转绕过或 DNS 重绑定
+  const { parsed, addresses } = await assertSafeRemoteUrl(url);
+  const pinnedAddr = addresses[0] || null;
   return new Promise((resolve, reject) => {
-    if (redirectCount > 5) return reject(new Error('Too many redirects'));
-    const parsed = new URL(url);
     const mod = parsed.protocol === 'https:' ? https : http;
     const options = {
       hostname: parsed.hostname,
@@ -24,14 +28,21 @@ function downloadBufferViaNodeHttp(url, timeoutMs = 30000, redirectCount = 0) {
         'Accept': 'image/*,*/*',
       },
       timeout: timeoutMs,
+      ...(pinnedAddr ? {
+        lookup: (_hostname, _opts, cb) => cb(null, pinnedAddr.address, pinnedAddr.family),
+      } : {}),
     };
     const req = mod.request(options, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-        const location = res.headers.location.startsWith('http')
-          ? res.headers.location
-          : `${parsed.protocol}//${parsed.host}${res.headers.location}`;
+        let nextUrl;
+        try {
+          nextUrl = new URL(res.headers.location, parsed).toString();
+        } catch (err) {
+          res.resume();
+          return reject(new Error('无效的重定向地址'));
+        }
         res.resume();
-        return resolve(downloadBufferViaNodeHttp(location, timeoutMs, redirectCount + 1));
+        return downloadBufferViaNodeHttp(nextUrl, timeoutMs, redirectCount + 1).then(resolve, reject);
       }
       if (res.statusCode < 200 || res.statusCode >= 300) {
         res.resume();
@@ -170,6 +181,12 @@ async function uploadToImageProxy(imageBuffer, mimeType, log, tag) {
     log.info('[图床上传] 已在 image_proxy.enabled 中禁用', { tag });
     return null;
   }
+  try {
+    await assertSafeRemoteUrl(uploadUrl);
+  } catch (err) {
+    log.warn('[图床上传] upload_url 未通过安全校验', { tag, error: err.message });
+    return null;
+  }
   const extMap = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif' };
   const ext = extMap[mimeType] || 'jpg';
   const filename = `ref_${Date.now()}.${ext}`;
@@ -192,6 +209,7 @@ async function uploadToImageProxy(imageBuffer, mimeType, log, tag) {
         method: 'POST',
         headers: { 'Content-Type': `multipart/form-data; boundary=${boundary}` },
         body,
+        redirect: 'manual',
         signal: AbortSignal.timeout(timeoutMs),
       });
       const raw = await res.text();
@@ -227,26 +245,19 @@ async function uploadToImageProxy(imageBuffer, mimeType, log, tag) {
  */
 async function uploadLocalImageToProxy(storagePath, localPathOrUrl, log, tag) {
   try {
-    let filePath = null;
-    let mimeType = 'image/jpeg';
-    if (localPathOrUrl && localPathOrUrl.startsWith('http')) {
-      // localhost URL → 提取 /static/ 后的相对路径
-      const afterStatic = localPathOrUrl.split('/static/')[1];
-      if (afterStatic && storagePath) {
-        filePath = path.join(storagePath, afterStatic.replace(/^\//, ''));
-      }
-    } else if (localPathOrUrl && storagePath) {
-      filePath = path.isAbsolute(localPathOrUrl)
-        ? localPathOrUrl
-        : path.join(storagePath, localPathOrUrl.replace(/^\//, ''));
+    // 禁用图床时提前返回，避免触发多余磁盘读取
+    if (!getImageProxyUploadSettings().enabled) {
+      log.info('[图床上传] 已在 image_proxy.enabled 中禁用', { tag });
+      return null;
     }
-    if (!filePath || !fs.existsSync(filePath)) {
-      log.warn('[图床上传] 本地文件不存在', { tag, filePath });
+    const filePath = resolveStorageInputToFile(storagePath, localPathOrUrl, '', { allowAbsolute: true });
+    if (!filePath) {
+      log.warn('[图床上传] 本地文件不存在或超出素材目录边界', { tag, input: String(localPathOrUrl || '').slice(0, 120) });
       return null;
     }
     const ext = path.extname(filePath).toLowerCase();
     const mimeMap = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp' };
-    mimeType = mimeMap[ext] || 'image/jpeg';
+    const mimeType = mimeMap[ext] || 'image/jpeg';
     const buf = fs.readFileSync(filePath);
     return await uploadToImageProxy(buf, mimeType, log, tag);
   } catch (e) {

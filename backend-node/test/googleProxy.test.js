@@ -78,7 +78,7 @@ async function startMockConnectProxy({ expectedAuth = null } = {}) {
   };
 }
 
-test('Google 域名判定只约束 Google API/媒体域，不影响国内与本机地址', () => {
+test('共享代理域名判定覆盖 Google 与 Grok (xAI)，不影响国内、本机或仿冒域名', () => {
   assert.equal(googleProxyService.isGoogleUrl('https://generativelanguage.googleapis.com/v1beta/models'), true);
   assert.equal(googleProxyService.isGoogleUrl('https://storage.googleapis.com/bucket/video.mp4'), true);
   assert.equal(googleProxyService.isGoogleUrl('https://lh3.googleusercontent.com/abc'), true);
@@ -89,9 +89,20 @@ test('Google 域名判定只约束 Google API/媒体域，不影响国内与本�
   assert.equal(googleProxyService.isGoogleUrl('https://dashscope.aliyuncs.com/compatible-mode/v1'), false);
   assert.equal(googleProxyService.isGoogleUrl('http://127.0.0.1:8188/prompt'), false);
   assert.equal(googleProxyService.isGoogleUrl('http://localhost:5679/health'), false);
+  assert.equal(googleProxyService.isXaiUrl('https://api.x.ai/v1/models'), true);
+  assert.equal(googleProxyService.isXaiUrl('https://api.x.ai/v1/videos/generations'), true);
+  assert.equal(googleProxyService.isXaiUrl('https://files.x.ai/video.mp4'), true);
+  assert.equal(googleProxyService.isXaiUrl('https://x.ai'), true);
+  assert.equal(googleProxyService.isXaiUrl('https://notx.ai/v1'), false);
+  assert.equal(googleProxyService.isXaiUrl('https://api.x.ai.evil.example/v1'), false);
+  assert.equal(googleProxyService.isXaiUrl('ftp://api.x.ai/v1'), false);
+  assert.equal(googleProxyService.isXaiUrl('http://127.0.0.1:7890'), false);
+  assert.equal(googleProxyService.isProxyTargetUrl('https://api.x.ai/v1/models'), true);
+  assert.equal(googleProxyService.isProxyTargetUrl('https://generativelanguage.googleapis.com/v1beta/models'), true);
+  assert.equal(googleProxyService.isProxyTargetUrl('https://api.deepseek.com/chat/completions'), false);
 });
 
-test('默认配置启用 Google 代理且默认协议为 https，未配置代理时阻止直连 Google', async () => {
+test('默认配置启用共享代理且默认协议为 https，未配置代理时阻止直连 Google 与 Grok', async () => {
   await withClearedProxyEnv(async () => {
     const db = createTestDb();
     try {
@@ -110,13 +121,94 @@ test('默认配置启用 Google 代理且默认协议为 https，未配置代理
         () => googleProxyService.fetchWithGoogleProxy('https://generativelanguage.googleapis.com/v1beta/models', {}, db),
         /必须走代理/
       );
+      assert.throws(
+        () => googleProxyService.getAgentForUrl('https://api.x.ai/v1/models', db),
+        /必须走代理/
+      );
+      await assert.rejects(
+        () => googleProxyService.fetchWithGoogleProxy('https://api.x.ai/v1/models', { method: 'GET' }, db),
+        /必须走代理/
+      );
 
-      // 非 Google 域名不受影响
+      // 非 Google / xAI 域名不受影响
       assert.equal(googleProxyService.getAgentForUrl('https://api.deepseek.com/chat/completions', db), undefined);
+
+      // 关闭共享代理约束后 xAI 也恢复直连；重新开启并配置后 xAI 使用 CONNECT Agent
+      googleProxyService.saveConfig(db, { enabled: false, protocol: 'http', host: '127.0.0.1', port: '7890' });
+      assert.equal(googleProxyService.getAgentForUrl('https://api.x.ai/v1/models', db), undefined);
+      googleProxyService.saveConfig(db, { enabled: true });
+      const xaiAgent = googleProxyService.getAgentForUrl('https://api.x.ai/v1/models', db);
+      assert.ok(xaiAgent);
+      xaiAgent.destroy();
     } finally {
       db.close();
     }
   });
+});
+
+test('xAI 视频生成、视频测试与模型列表均通过共享代理包装函数并传递 db', async () => {
+  const db = createTestDb();
+  const originalFetch = googleProxyService.fetchWithGoogleProxy;
+  const calls = [];
+  googleProxyService.fetchWithGoogleProxy = async (url, init = {}, dbArg = null) => {
+    calls.push({ url: String(url), init, dbArg });
+    if (String(url).endsWith('/v1/models')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ data: [{ id: 'grok-4.6' }] }) };
+    }
+    if (String(url).endsWith('/v1/videos/generations')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ request_id: 'req_xai_proxy_test' }) };
+    }
+    if (String(url).endsWith('/chat/completions')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [] }) };
+    }
+    throw new Error('unexpected xAI test url: ' + url);
+  };
+  try {
+    aiConfigService.createConfig(db, quiet, {
+      service_type: 'video',
+      provider: 'xai',
+      name: 'xAI 代理测试',
+      base_url: 'https://api.x.ai',
+      api_key: 'synthetic-xai-key',
+      model: ['grok-imagine-video'],
+      default_model: 'grok-imagine-video',
+      endpoint: '/v1/videos/generations',
+      is_default: true,
+    });
+
+    const submit = await videoClient.callVideoApi(db, quiet, {
+      prompt: 'proxy route test',
+      model: 'grok-imagine-video',
+    });
+    assert.equal(submit.task_id, 'req_xai_proxy_test');
+    assert.equal(calls[0].url, 'https://api.x.ai/v1/videos/generations');
+    assert.equal(calls[0].dbArg, db);
+    assert.equal(calls[0].init.headers.Authorization, 'Bearer synthetic-xai-key');
+
+    await aiConfigService.testConnection({
+      service_type: 'video',
+      provider: 'xai',
+      base_url: 'https://api.x.ai',
+      api_key: 'synthetic-xai-key',
+      model: ['grok-imagine-video'],
+    }, db);
+    assert.equal(calls[1].url, 'https://api.x.ai/chat/completions');
+    assert.equal(calls[1].dbArg, db);
+
+    const list = await aiConfigService.fetchAvailableModels({
+      service_type: 'text',
+      provider: 'xai',
+      base_url: 'https://api.x.ai/v1',
+      api_key: 'synthetic-xai-key',
+    }, db);
+    assert.equal(list.total, 1);
+    assert.equal(list.models[0].id, 'grok-4.6');
+    assert.equal(calls[2].url, 'https://api.x.ai/v1/models');
+    assert.equal(calls[2].dbArg, db);
+  } finally {
+    googleProxyService.fetchWithGoogleProxy = originalFetch;
+    db.close();
+  }
 });
 
 test('代理配置支持粘贴完整 URL、保留/清除密码、禁止不支持协议且严格脱敏', () => {

@@ -1,10 +1,12 @@
 <template>
   <div class="app">
     <router-view />
+    <BackendLogDrawer />
   </div>
 </template>
 
 <script setup lang="ts">
+import BackendLogDrawer from '@/components/BackendLogDrawer.vue'
 </script>
 
 <style>

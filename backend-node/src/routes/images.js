@@ -105,6 +105,7 @@ function routes(db, cfg, log) {
         response.created(res, item);
       } catch (err) {
         log.error('images upload', { error: err.message });
+        if (err.statusCode === 400) return response.badRequest(res, err.message);
         response.internalError(res, err.message);
       }
     },

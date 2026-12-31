@@ -44,20 +44,26 @@ import { money } from '@/utils/videoCostReport'
 const props = defineProps({ shot:Object, models:{type:Array,default:()=>[]}, estimate:Object, busy:Boolean })
 const emit = defineEmits(['changed','draft'])
 const selection=ref('auto'), promptOpen=ref(false), promptState=ref({}), intentText=ref(''),promptText=ref(''),promptDirty=ref(false),optimizing=ref(false)
+function currentSelectionKey() {
+  if (!props.shot.video_model) return 'auto'
+  if (props.shot.video_provider === 'local_tela') return 'local:tela-minimax-h3'
+  if (props.shot.video_provider === 'local_comfyui') return 'local:minimax-h3'
+  return `cloud:${props.shot.video_config_id}:${encodeURIComponent(props.shot.video_model)}`
+}
 watch(()=>[props.shot.video_model,props.shot.video_config_id,props.shot.video_provider],()=>{
-  selection.value=props.shot.video_model ? props.shot.video_provider==='local_comfyui' ? 'local:minimax-h3' : `cloud:${props.shot.video_config_id}:${encodeURIComponent(props.shot.video_model)}` : 'auto'
+  selection.value=currentSelectionKey()
 },{immediate:true})
 async function saveSelection(key) {
   try { await hybridVideoAPI.selection({scope:'shots',shot_ids:[props.shot.id],key});emit('changed');return true }
   catch(e) {
-    selection.value=props.shot.video_model ? props.shot.video_provider==='local_comfyui' ? 'local:minimax-h3' : `cloud:${props.shot.video_config_id}:${encodeURIComponent(props.shot.video_model)}` : 'auto'
+    selection.value=currentSelectionKey()
     ElMessage.error(e.message);return false
   }
 }
 async function upgrade(key) { selection.value=key;if(await saveSelection(key)) ElMessage.success('已选择云模型，点击生成时仍需确认费用') }
 async function keepLocal() {
   const records=await hybridVideoAPI.history(props.shot.episode_id)
-  const local=records.find(r=>r.storyboard_id===props.shot.id && r.provider==='local_comfyui' && r.status==='completed')
+  const local=records.find(r=>r.storyboard_id===props.shot.id && ['local_tela','local_comfyui'].includes(r.provider) && r.status==='completed')
   if (!local) return ElMessage.info('请先完成本地视频生成')
   await storyboardsAPI.update(props.shot.id,{video_url:local.video_url})
   emit('changed'); ElMessage.success('已将本地视频用于最终合成')

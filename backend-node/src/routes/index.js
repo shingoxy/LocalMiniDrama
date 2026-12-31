@@ -56,27 +56,73 @@ function setupRouter(cfg, db, log) {
   r.get('/dramas/stats', drama.getDramaStats);
   // 导出/导入（放在 :id 路由前，避免被 :id 捕获）
   r.get('/dramas/:id/export', drama.exportDrama);
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { randomUUID } = require('crypto');
   const multer = require('multer');
-  const importUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 500 * 1024 * 1024 } });
-  r.post('/dramas/import', importUpload.single('file'), drama.importDrama);
-  r.post('/dramas/import-novel', importUpload.single('file'), async (req, res) => {
+  const importTmpDir = path.join(os.tmpdir(), 'lmd-imports');
+  const importDiskStorage = multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      try {
+        fs.mkdirSync(importTmpDir, { recursive: true });
+        cb(null, importTmpDir);
+      } catch (err) {
+        cb(err);
+      }
+    },
+    filename: (_req, file, cb) => {
+      const ext = path.extname(file.originalname || '').toLowerCase().replace(/[^.a-z0-9]/g, '');
+      cb(null, `imp_${Date.now()}_${randomUUID()}${ext}`);
+    },
+  });
+  const makeExtFilter = (allowedExts, errMsg) => (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    if (!allowedExts.includes(ext)) {
+      const err = new Error(errMsg);
+      err.statusCode = 400;
+      return cb(err);
+    }
+    cb(null, true);
+  };
+  const zipImportUpload = multer({
+    storage: importDiskStorage,
+    limits: { fileSize: 500 * 1024 * 1024 },
+    fileFilter: makeExtFilter(['.zip'], '仅支持上传 .zip 项目文件'),
+  });
+  const novelImportUpload = multer({
+    storage: importDiskStorage,
+    limits: { fileSize: 20 * 1024 * 1024 },
+    fileFilter: makeExtFilter(['.txt', '.md'], '仅支持上传 .txt 或 .md 小说文本文件'),
+  });
+  r.post('/dramas/import', zipImportUpload.single('file'), drama.importDrama);
+  r.post('/dramas/import-novel', novelImportUpload.single('file'), async (req, res) => {
+    const tempFilePath = req.file?.path || null;
     try {
       const novelImportService = require('../services/novelImportService');
       let text = '';
-      if (req.file && req.file.buffer) {
+      if (tempFilePath && fs.existsSync(tempFilePath)) {
+        text = fs.readFileSync(tempFilePath, 'utf8');
+      } else if (req.file && req.file.buffer) {
         text = req.file.buffer.toString('utf8');
       } else if (req.body && req.body.text) {
         text = req.body.text;
       }
       if (!text.trim()) return response.badRequest(res, '请上传小说文本文件或提供 text 参数');
       const title = req.body?.title || '';
-      const maxChapters = Number(req.body?.max_chapters) || 20;
+      const maxChapters = Math.max(1, Math.min(500, Number(req.body?.max_chapters) || 50));
       const aiSummarize = req.body?.ai_summarize === 'true' || req.body?.ai_summarize === true;
-      const result = await novelImportService.importNovel(db, log, { text, title, maxChapters, aiSummarize });
+      const dramaId = req.body?.drama_id || req.body?.dramaId || undefined;
+      const contentMode = req.body?.content_mode || req.body?.contentMode || undefined;
+      const result = await novelImportService.importNovel(db, log, { text, title, maxChapters, aiSummarize, dramaId, contentMode });
       response.success(res, result);
     } catch (err) {
       log.error('dramas import-novel', { error: err.message });
       response.internalError(res, err.message);
+    } finally {
+      if (tempFilePath) {
+        try { fs.unlinkSync(tempFilePath); } catch (_) {}
+      }
     }
   });
   r.get('/dramas/examples', drama.listExamples);
@@ -90,6 +136,7 @@ function setupRouter(cfg, db, log) {
   r.get('/dramas/:id/props', drama.listProps);
   r.get('/dramas/:id', drama.getDrama);
   r.put('/dramas/:id', drama.updateDrama);
+  r.put('/dramas/:id/content-mode', drama.updateDramaContentMode);
   r.delete('/dramas/:id', drama.deleteDrama);
 
   // ---------- ai-configs ----------
@@ -218,7 +265,33 @@ function setupRouter(cfg, db, log) {
   // 之前可能有部分路由指向了 storyboards.episodeStoryboardsGenerate，这可能导致参数解析不一致
   r.post('/episodes/:episode_id/storyboards', drama.generateStoryboard);
   r.post('/episodes/:episode_id/props/extract', prop.extractProps);
-  r.post('/episodes/:episode_id/characters/extract', stub.episodeCharactersExtract);
+  r.post('/episodes/:episode_id/characters/extract', (req, res) => {
+    try {
+      const epId = Number(req.params.episode_id);
+      if (!Number.isFinite(epId) || epId <= 0) return response.badRequest(res, '无效的 episode_id');
+      const ep = db.prepare(
+        'SELECT id, drama_id, title, description, script_content, source_title, source_content FROM episodes WHERE id = ? AND deleted_at IS NULL'
+      ).get(epId);
+      if (!ep) return response.notFound(res, '剧集不存在');
+      const { resolveEpisodeSourceText } = require('../utils/episodeSourceText');
+      const outline = resolveEpisodeSourceText(ep);
+      if (!outline) return response.badRequest(res, '当前分集正文为空，无法提取角色');
+      const characterGenerationService = require('../services/characterGenerationService');
+      const taskId = characterGenerationService.generateCharacters(db, cfg, log, {
+        drama_id: ep.drama_id,
+        episode_id: ep.id,
+        scope: 'episode',
+        outline,
+        model: req.body?.model,
+        content_mode: req.body?.content_mode,
+        overwrite_existing: req.body?.overwrite_existing === true,
+      });
+      response.success(res, { task_id: taskId, status: 'pending' });
+    } catch (err) {
+      log.error('episodes characters/extract', { error: err.message });
+      response.internalError(res, err.message || '创建角色提取任务失败');
+    }
+  });
   r.get('/episodes/:episode_id/storyboards', storyboards.episodeStoryboardsGet);
   r.post('/episodes/:episode_id/finalize', drama.finalizeEpisode);
   r.get('/episodes/:episode_id/download', drama.downloadEpisodeVideo);
@@ -227,6 +300,32 @@ function setupRouter(cfg, db, log) {
   r.get('/tasks/:task_id', task.getTaskStatus);
   r.post('/tasks/:task_id/cancel', task.cancelTaskStatus);
   r.get('/tasks', task.getResourceTasks);
+
+  // ---------- logs（实时后台日志与活跃任务监控：仅限本机前端页面访问）----------
+  const requireLocalUiLogAccess = createLocalUiLogGuard(cfg);
+  r.get('/logs', requireLocalUiLogAccess, (req, res) => {
+    const logger = require('../logger');
+    const sinceId = Number(req.query.since_id || 0);
+    const limit = Number(req.query.limit || 200);
+    const { logs, latest_id } = logger.getRecentLogs({ sinceId, limit });
+    let active_tasks = [];
+    try {
+      active_tasks = db
+        .prepare(
+          `SELECT id, type, resource_id, status, progress, message, updated_at
+           FROM async_tasks
+           WHERE status IN ('pending', 'processing') AND deleted_at IS NULL
+           ORDER BY updated_at DESC
+           LIMIT 20`
+        )
+        .all();
+    } catch (_) {}
+    response.success(res, { logs, latest_id, active_tasks });
+  });
+  r.post('/logs/clear', requireLocalUiLogAccess, (_req, res) => {
+    const logger = require('../logger');
+    response.success(res, logger.clearLogs());
+  });
 
   // ---------- scenes ----------
   r.get('/scenes/:scene_id', scenes.getOne);
@@ -308,6 +407,8 @@ function setupRouter(cfg, db, log) {
   r.put('/settings/language', settings.updateLanguage);
   r.get('/settings/generation', settings.getGenerationSettings);
   r.put('/settings/generation', settings.updateGenerationSettings);
+  r.get('/settings/content-mode', settings.getContentModeSettings);
+  r.put('/settings/content-mode', settings.updateContentModeSettings);
   r.get('/settings/google-proxy', settings.getGoogleProxy);
   r.put('/settings/google-proxy', settings.updateGoogleProxy);
   r.post('/settings/google-proxy/test', settings.testGoogleProxy);
@@ -337,4 +438,54 @@ function setupRouter(cfg, db, log) {
   return r;
 }
 
-module.exports = { setupRouter };
+/** 限制日志接口仅限本机前端页面访问（校验回环 IP、自定义头与来源 origin） */
+function createLocalUiLogGuard(cfg) {
+  const configuredOrigins = Array.isArray(cfg?.server?.cors_origins) ? cfg.server.cors_origins : [];
+  const parseOrigin = (value) => {
+    if (!value) return null;
+    try {
+      return new URL(String(value)).origin;
+    } catch (_) {
+      return null;
+    }
+  };
+  return (req, res, next) => {
+    const remoteIp = String(req.socket?.remoteAddress || req.ip || '').trim().toLowerCase();
+    const isLoopbackIp = remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1';
+    if (!isLoopbackIp) {
+      return res.status(403).json({ success: false, error: { code: 'FORBIDDEN', message: '日志接口仅限本机访问' } });
+    }
+    if (req.headers['x-localminidrama-ui'] !== '1') {
+      return res.status(403).json({ success: false, error: { code: 'FORBIDDEN', message: '日志接口仅限本机前端页面访问' } });
+    }
+    const secFetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+    if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'same-site') {
+      return res.status(403).json({ success: false, error: { code: 'FORBIDDEN', message: '不允许跨站访问日志接口' } });
+    }
+    const localPort = req.socket?.localPort || Number(process.env.PORT) || Number(cfg?.server?.port) || 5679;
+    const allowedOrigins = new Set([
+      ...configuredOrigins,
+      `http://127.0.0.1:${localPort}`,
+      `http://localhost:${localPort}`,
+      `http://[::1]:${localPort}`,
+    ]);
+    const originHeader = req.headers.origin ? parseOrigin(req.headers.origin) : null;
+    const refererOrigin = req.headers.referer ? parseOrigin(req.headers.referer) : null;
+    if (req.headers.origin && (!originHeader || !allowedOrigins.has(originHeader))) {
+      return res.status(403).json({ success: false, error: { code: 'FORBIDDEN', message: 'Origin 不在允许列表内' } });
+    }
+    if (req.headers.referer && (!refererOrigin || !allowedOrigins.has(refererOrigin))) {
+      return res.status(403).json({ success: false, error: { code: 'FORBIDDEN', message: 'Referer 不在允许列表内' } });
+    }
+    const hasTrustedOrigin =
+      (originHeader && allowedOrigins.has(originHeader)) ||
+      (refererOrigin && allowedOrigins.has(refererOrigin)) ||
+      secFetchSite === 'same-origin';
+    if (!hasTrustedOrigin) {
+      return res.status(403).json({ success: false, error: { code: 'FORBIDDEN', message: '日志接口仅限本机前端页面访问' } });
+    }
+    next();
+  };
+}
+
+module.exports = { setupRouter, createLocalUiLogGuard };

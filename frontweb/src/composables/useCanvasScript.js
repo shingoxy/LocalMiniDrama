@@ -1,5 +1,5 @@
 import { ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { dramaAPI } from '@/api/drama'
 import { generationAPI } from '@/api/generation'
 import { propAPI } from '@/api/props'
@@ -58,12 +58,12 @@ export function useCanvasScript(deps) {
     nodeStatus?.clear(scriptNodeId(episodeId))
   }
 
-  async function runExtractTask(taskId, label) {
+  async function runExtractTask(taskId, label, maxAttempts = 450) {
     if (!taskId) {
       await refreshCanvas(true)
       return
     }
-    const polled = await pollTask(taskId, () => refreshCanvas(true))
+    const polled = await pollTask(taskId, () => refreshCanvas(true), maxAttempts)
     if (polled.status !== 'completed') {
       throw new Error(polled.error || `${label}失败`)
     }
@@ -78,8 +78,10 @@ export function useCanvasScript(deps) {
     scriptBusy.value = true
     setScriptBusy(episodeId, 'save_script', CANVAS_NODE_STATUS_LABELS.save_script)
     try {
+      const text = (scriptContent || '').trim()
       const payload = buildEpisodesPayload(d, episodeId, {
-        script_content: (scriptContent || '').trim(),
+        script_content: text,
+        description: text,
         title: (title || '').trim() || undefined,
       })
       await dramaAPI.saveEpisodes(did, payload)
@@ -91,14 +93,14 @@ export function useCanvasScript(deps) {
     }
   }
 
-  async function _extractCharacters(episodeId, scriptContent) {
+  async function _extractCharacters(episodeId, scriptContent, overwriteExisting = false) {
     const did = dramaId.value
-    const outline = (scriptContent || '').trim() || undefined
+    // 角色库是全剧共享的：任一集触发都按全剧提取一次，结果回链到所有分集
     const res = await generationAPI.generateCharacters(did, {
-      episode_id: episodeId,
-      outline,
+      scope: 'drama',
+      overwrite_existing: overwriteExisting,
     })
-    await runExtractTask(res?.task_id, '提取角色')
+    await runExtractTask(res?.task_id, '提取角色', 3600)
   }
 
   async function _extractScenes(episodeId) {
@@ -118,10 +120,30 @@ export function useCanvasScript(deps) {
 
   async function extractCharacters(episodeId, scriptContent) {
     if (!dramaId.value || !episodeId) throw new Error('请先选择集数')
+    let overwriteExisting = false
+    const existingCount = (drama.value?.characters || []).length
+    if (existingCount > 0) {
+      try {
+        await ElMessageBox.confirm(
+          `当前已有 ${existingCount} 个角色。重新提取时，请选择保留已有设定（仅新增与补空）或覆盖更新已有角色字段。`,
+          '重新提取全剧角色',
+          {
+            type: 'warning',
+            distinguishCancelAndClose: true,
+            confirmButtonText: '保留已有设定（仅新增与补空）',
+            cancelButtonText: '覆盖更新已有角色字段',
+          }
+        )
+        overwriteExisting = false
+      } catch (action) {
+        if (action === 'cancel') overwriteExisting = true
+        else return
+      }
+    }
     scriptBusy.value = true
     setScriptBusy(episodeId, 'extract_chars', CANVAS_NODE_STATUS_LABELS.extract_chars)
     try {
-      await _extractCharacters(episodeId, scriptContent)
+      await _extractCharacters(episodeId, scriptContent, overwriteExisting)
       ElMessage.success('角色提取完成')
     } finally {
       scriptBusy.value = false

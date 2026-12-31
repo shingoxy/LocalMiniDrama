@@ -110,6 +110,17 @@
             </div>
           </div>
         </div>
+        <div v-if="total > pageSize" class="projects-pagination">
+          <el-pagination
+            v-model:current-page="page"
+            v-model:page-size="pageSize"
+            :total="total"
+            :page-sizes="[20, 50, 100]"
+            layout="total, sizes, prev, pager, next"
+            @current-change="loadList"
+            @size-change="onPageSizeChange"
+          />
+        </div>
       </div>
     </main>
 
@@ -138,6 +149,14 @@
             <el-option label="21:9 宽银幕" value="21:9" />
           </el-select>
           <p style="margin: 4px 0 0; font-size: 12px; color: #71717a;">影响分镜图和视频的生成比例，短视频选 9:16</p>
+        </el-form-item>
+        <el-form-item label="内容模式">
+          <el-select v-model="newForm.adult_mode" style="width: 100%">
+            <el-option :label="`继承全局默认（当前：${globalAdultDefault ? '18+' : '标准'}）`" value="inherit" />
+            <el-option label="标准模式" value="standard" />
+            <el-option label="18+ 成人创作" value="adult" />
+          </el-select>
+          <p style="margin: 4px 0 0; font-size: 12px; color: #71717a;">当前生效：{{ effectiveContentModeLabel(newForm.adult_mode) }}</p>
         </el-form-item>
       </el-form>
       <template #footer>
@@ -344,6 +363,14 @@
         <el-form-item label="故事">
           <el-input v-model="editForm.description" type="textarea" :rows="3" placeholder="输入故事梗概（选填）" />
         </el-form-item>
+        <el-form-item label="内容模式">
+          <el-select v-model="editForm.adult_mode" style="width: 100%">
+            <el-option :label="`继承全局默认（当前：${globalAdultDefault ? '18+' : '标准'}）`" value="inherit" />
+            <el-option label="标准模式" value="standard" />
+            <el-option label="18+ 成人创作" value="adult" />
+          </el-select>
+          <p style="margin: 4px 0 0; font-size: 12px; color: #71717a;">当前生效：{{ effectiveContentModeLabel(editForm.adult_mode) }}</p>
+        </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="showEditDialog = false">取消</el-button>
@@ -367,7 +394,7 @@ import { propLibraryAPI } from '@/api/propLibrary'
 import AIConfigContent from '@/components/AIConfigContent.vue'
 import { uploadAPI } from '@/api/upload'
 import { aiAPI } from '@/api/ai'
-import { generationSettingsAPI } from '@/api/prompts'
+import { generationSettingsAPI, contentModeAPI } from '@/api/prompts'
 import { imagesAPI } from '@/api/images'
 import { taskAPI } from '@/api/task'
 import { getStyleLabel } from '@/constants/styleOptions'
@@ -434,6 +461,8 @@ async function doGenerateLibImg(form, prompt, api, reloadFn) {
 const loading = ref(false)
 const dramas = ref([])
 const total = ref(0)
+const page = ref(1)
+const pageSize = ref(50)
 
 const showAiConfigDialog = ref(false)
 const showWechat = ref(false)
@@ -595,7 +624,8 @@ async function onDeletePropLibrary(item) {
 }
 
 const showNewDialog = ref(false)
-const newForm = ref({ title: '', description: '', aspect_ratio: '16:9' })
+const newForm = ref({ title: '', description: '', aspect_ratio: '16:9', adult_mode: 'inherit' })
+const globalAdultDefault = ref(false)
 const newSaving = ref(false)
 const exportingId = ref(null)
 const importing = ref(false)
@@ -625,13 +655,27 @@ async function onImportExample(ex) {
 }
 
 const showEditDialog = ref(false)
-const editForm = ref({ id: null, title: '', description: '' })
+const editForm = ref({ id: null, title: '', description: '', adult_mode: 'standard' })
+const initialEditAdultMode = ref('standard')
 const editSaving = ref(false)
+
+function effectiveContentModeLabel(mode) {
+  if (mode === 'adult') return '18+ 成人创作'
+  if (mode === 'standard') return '标准模式'
+  return globalAdultDefault.value ? '18+ 成人创作（跟随全局默认）' : '标准模式（跟随全局默认）'
+}
+
+async function loadGlobalContentMode() {
+  try {
+    const res = await contentModeAPI.get()
+    globalAdultDefault.value = res?.default_mode === 'adult'
+  } catch (_) {}
+}
 
 function loadList() {
   loading.value = true
   dramaAPI
-    .list({ page: 1, page_size: 50 })
+    .list({ page: page.value, page_size: pageSize.value })
     .then((res) => {
       dramas.value = res?.items ?? []
       total.value = res?.pagination?.total ?? 0
@@ -642,6 +686,11 @@ function loadList() {
     .finally(() => {
       loading.value = false
     })
+}
+
+function onPageSizeChange() {
+  page.value = 1
+  loadList()
 }
 
 function formatDate(val) {
@@ -671,6 +720,7 @@ function totalStoryboards(d) {
 }
 
 async function goNewProject() {
+  await loadGlobalContentMode()
   try {
     const settings = await generationSettingsAPI.get()
     newForm.value.aspect_ratio = settings.creation_defaults?.metadata?.aspect_ratio || '16:9'
@@ -679,7 +729,7 @@ async function goNewProject() {
 }
 
 function resetNewForm() {
-  newForm.value = { title: '', description: '', aspect_ratio: '16:9' }
+  newForm.value = { title: '', description: '', aspect_ratio: '16:9', adult_mode: 'inherit' }
 }
 
 async function submitNew() {
@@ -687,7 +737,7 @@ async function submitNew() {
   if (!title) return
   newSaving.value = true
   try {
-    const drama = await dramaAPI.create({ title, description: newForm.value.description?.trim() || undefined, metadata: { aspect_ratio: newForm.value.aspect_ratio || '16:9' } })
+    const drama = await dramaAPI.create({ title, description: newForm.value.description?.trim() || undefined, metadata: { aspect_ratio: newForm.value.aspect_ratio || '16:9', adult_mode: newForm.value.adult_mode || 'inherit' } })
     showNewDialog.value = false
     ElMessage.success('项目已创建')
     loadList()
@@ -700,12 +750,16 @@ async function submitNew() {
 }
 
 function openEditDialog(d) {
-  editForm.value = { id: d.id, title: d.title || '', description: d.description || '' }
+  const rawMode = d.metadata?.adult_mode
+  const mode = ['inherit', 'standard', 'adult'].includes(rawMode) ? rawMode : 'standard'
+  initialEditAdultMode.value = mode
+  editForm.value = { id: d.id, title: d.title || '', description: d.description || '', adult_mode: mode }
   showEditDialog.value = true
 }
 
 function resetEditForm() {
-  editForm.value = { id: null, title: '', description: '' }
+  initialEditAdultMode.value = 'standard'
+  editForm.value = { id: null, title: '', description: '', adult_mode: 'standard' }
 }
 
 async function submitEdit() {
@@ -714,6 +768,10 @@ async function submitEdit() {
   editSaving.value = true
   try {
     await dramaAPI.update(editForm.value.id, { title, description: editForm.value.description?.trim() || undefined })
+    // 仅在用户实际更改内容模式时才写回 adult_mode，避免编辑旧项目标题/梗概时顺带改写 metadata
+    if (editForm.value.adult_mode !== initialEditAdultMode.value) {
+      await dramaAPI.updateContentMode(editForm.value.id, { adult_mode: editForm.value.adult_mode || 'standard' })
+    }
     showEditDialog.value = false
     ElMessage.success('已保存')
     loadList()
@@ -786,6 +844,7 @@ async function onDelete(d) {
   try {
     await dramaAPI.delete(d.id)
     ElMessage.success('已删除')
+    if (dramas.value.length === 1 && page.value > 1) page.value -= 1
     loadList()
   } catch (e) {
     ElMessage.error(e.message || '删除失败')
@@ -795,6 +854,7 @@ async function onDelete(d) {
 onMounted(async () => {
   loadList()
   loadExamples()
+  loadGlobalContentMode()
   try {
     const lock = await aiAPI.getVendorLock()
     vendorLockEnabled.value = !!lock?.enabled
@@ -990,6 +1050,11 @@ html.light .btn-import {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
   gap: 18px;
+}
+.projects-pagination {
+  margin-top: 24px;
+  display: flex;
+  justify-content: center;
 }
 .project-card {
   position: relative;

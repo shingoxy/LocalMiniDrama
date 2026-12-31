@@ -9,6 +9,7 @@ import { getDramaGenerationOptions } from '@/utils/canvasWorkflow'
 import { runImageStep, runVideoStep } from '@/composables/useCanvasWorkflowRunner'
 import { hasStoryboardImage, hasStoryboardVideo } from '@/utils/storyboardMedia'
 import { CANVAS_NODE_STATUS_LABELS } from '@/composables/useCanvasNodeStatus'
+import { resolveEpisodeScriptText } from '@/utils/episodeScriptText'
 
 async function pollTask(taskId, onTick, maxAttempts = 450, interval = 2000) {
   if (!taskId) return { status: 'completed' }
@@ -56,7 +57,7 @@ export function useCanvasEpisodeGenerate(deps) {
     const meta = parseDramaMetadata(drama.value?.metadata)
     const gen = getDramaGenerationOptions(drama.value)
     const ep = getEpisode()
-    const scriptLen = (ep?.script_content || '').trim().length
+    const scriptLen = resolveEpisodeScriptText(ep).length
     let videoDuration
     if (meta.video_clip_duration) {
       videoDuration = Number(meta.video_clip_duration)
@@ -102,7 +103,7 @@ export function useCanvasEpisodeGenerate(deps) {
       ElMessage.warning('请先在顶栏选择某一集（AI 生成针对单集剧本）')
       return
     }
-    if (!(ep.script_content || '').trim()) {
+    if (!resolveEpisodeScriptText(ep)) {
       ElMessage.warning('该集暂无剧本，请先在列表模式编写或导入剧本')
       return
     }
@@ -146,6 +147,47 @@ export function useCanvasEpisodeGenerate(deps) {
     } finally {
       clearInterval(refreshTimer)
       clearEpisodeSbBusy()
+      episodeGenerating.value = false
+      episodeGenProgress.value = ''
+    }
+  }
+
+  async function batchPolishPrompts() {
+    const ep = getEpisode()
+    if (!ep) {
+      ElMessage.warning('请先选择集数')
+      return
+    }
+    const boards = getStoryboardsForEpisode()
+    const todo = boards.filter(
+      (sb) => sb.creation_mode !== 'universal' && !String(sb.polished_prompt || '').trim()
+    )
+    if (!todo.length) {
+      ElMessage.info('当前集分镜提示词均已润色（全能模式请单独使用全能提示词）')
+      return
+    }
+    episodeGenerating.value = true
+    let ok = 0
+    let failed = 0
+    try {
+      for (let i = 0; i < todo.length; i++) {
+        const sb = todo[i]
+        episodeGenProgress.value = `批量润色提示词 ${i + 1}/${todo.length}：分镜 #${sb.storyboard_number ?? sb.id}`
+        setSbBusy(sb, 'polish', `${CANVAS_NODE_STATUS_LABELS.polish} ${i + 1}/${todo.length}`)
+        try {
+          await storyboardsAPI.polishPrompt(sb.id, { sync_snapshot: true })
+          ok++
+          await refreshCanvas(true)
+        } catch (e) {
+          failed++
+          ElMessage.error(`分镜 #${sb.storyboard_number ?? sb.id} 润色失败：${e?.message || e}`)
+        } finally {
+          clearSbBusy(sb)
+        }
+      }
+      if (failed === 0) ElMessage.success(`批量润色提示词完成，共 ${ok} 镜`)
+      else ElMessage.warning(`润色完成 ${ok} 镜，失败 ${failed} 镜`)
+    } finally {
       episodeGenerating.value = false
       episodeGenProgress.value = ''
     }
@@ -252,6 +294,7 @@ export function useCanvasEpisodeGenerate(deps) {
     episodeGenerating,
     episodeGenProgress,
     aiGenerateStoryboards,
+    batchPolishPrompts,
     batchGenerateImages,
     batchGenerateVideos,
   }

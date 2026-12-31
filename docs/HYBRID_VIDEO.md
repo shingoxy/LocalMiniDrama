@@ -6,7 +6,7 @@
 
 打开项目的 Storyboard 列表。顶部显示 Hybrid Local + Cloud 工具栏，每个 Shot 下方显示 Video Model、API 成本、本机耗时和 Prompt 操作。延续现有列表与画布工作流，不另建制作页面。
 
-模型列表来自启用的视频 AI 配置，包含 Local MiniMax H3 和当前账户配置的 Seedance、Kling、其他视频模型。同名模型的不同配置独立列出，保存具体配置 ID；生成期间不重新绑定默认配置。
+模型列表包含默认本地 **Tela MiniMax H3**（`local:tela-minimax-h3`，直调本机 `tela.exe`）、可选本地 **ComfyUI MiniMax H3**（`local:minimax-h3`）以及当前账户启用的 Seedance、Kling 等云视频模型。同名模型的不同配置独立列出，保存具体配置 ID；生成期间不重新绑定默认配置。
 
 ## 模型继承
 
@@ -15,9 +15,15 @@
 | 1 | 单个 Shot 的显式选择 | `storyboards.video_provider / video_model / video_config_id` |
 | 2 | Episode 整集设置 | `episodes.video_selection` |
 | 3 | Project Default Video Model | `dramas.default_video_selection` |
-| 4 | 原 AI 默认视频模型 | 现有启用的 AI 视频配置 |
+| 4 | 默认本地兜底 | `local:tela-minimax-h3`（未保存过模型选择的旧项目也会走此默认；云端与 ComfyUI H3 需显式选择） |
 
-Auto / Default 代表继承，不代表随机模型。关闭原 AI 配置后显式选择会报错，不自动用其他收费模型替换。历史无新增字段的 Shot 按原默认配置解析。
+Auto / Default 代表继承，不代表随机模型。关闭原 AI 配置后显式选择会报错，不自动用其他收费模型替换。
+
+### Tela H3 默认设置、LoRA 与显存协调
+
+在 **ComfyUI / Tela / Cost Settings** 中可配置 Tela H3 默认底模、采样参数与 LoRA 列表（开关、强度、`branch / fold / auto / ref` 模式），也支持单次提交通过 `tela_loras` 覆盖。未启用任何 LoRA 时显式传 `--lora none`，不会回退到 CLI 内置 preset。
+
+Tela H3 是独立子进程，不依赖 ComfyUI 在线。若 ComfyUI 同时在线，获取本机 GPU 锁后、启动 Tela 前会等待 ComfyUI `/queue` 空闲并调用 `/free` 释放显存。`settings.tela.bin` 仅允许命令名 `tela` / `tela.exe` 或以其结尾的绝对路径；提示词优化阶段不占用本机 GPU 互斥锁，并在优化、等待 ComfyUI 与 `render` 全阶段支持取消中止。
 
 ### 一键全部本地 / 一键全部云端
 

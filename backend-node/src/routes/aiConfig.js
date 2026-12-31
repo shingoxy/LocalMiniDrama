@@ -1,10 +1,63 @@
 const aiConfigService = require('../services/aiConfigService');
 const response = require('../response');
 
+/** 脱敏 AI 配置响应，不向浏览器返回明文 API Key 或内嵌密钥 */
+function sanitizeConfig(config) {
+  if (!config) return config;
+  const hasApiKey = !!(config.api_key && String(config.api_key).trim());
+  let settings = config.settings;
+  let hasKlingAccessKey = false;
+  let hasKlingSecret = false;
+  let hasAccessKeyId = false;
+  let hasSecretAccessKey = false;
+  if (settings) {
+    try {
+      const parsed = typeof settings === 'string' ? JSON.parse(settings) : { ...settings };
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        hasKlingAccessKey = !!(parsed.kling_access_key && String(parsed.kling_access_key).trim());
+        hasKlingSecret = !!(parsed.kling_secret_key && String(parsed.kling_secret_key).trim());
+        hasAccessKeyId = !!(parsed.access_key_id && String(parsed.access_key_id).trim());
+        hasSecretAccessKey = !!(parsed.secret_access_key && String(parsed.secret_access_key).trim());
+        if (hasKlingAccessKey) delete parsed.kling_access_key;
+        if (hasKlingSecret) delete parsed.kling_secret_key;
+        if (hasAccessKeyId) delete parsed.access_key_id;
+        if (hasSecretAccessKey) delete parsed.secret_access_key;
+        settings = typeof config.settings === 'string' ? JSON.stringify(parsed) : parsed;
+      }
+    } catch (_) {}
+  }
+  return {
+    ...config,
+    api_key: '',
+    has_api_key: hasApiKey,
+    settings,
+    has_kling_access_key: hasKlingAccessKey,
+    has_kling_secret_key: hasKlingSecret,
+    has_access_key_id: hasAccessKeyId,
+    has_secret_access_key: hasSecretAccessKey,
+  };
+}
+
+/** 复用已保存密钥时校验目标 base_url 与库内源站 origin 一致，防止借 config_id 把密钥外发到任意地址 */
+function assertSameOriginWhenReusingSecret(savedUrl, targetUrl) {
+  let savedOrigin;
+  let targetOrigin;
+  try {
+    savedOrigin = new URL(String(savedUrl || '')).origin;
+    targetOrigin = new URL(String(targetUrl || '')).origin;
+  } catch (_) {
+    return { ok: false, error: 'Base URL 格式无效' };
+  }
+  if (savedOrigin !== targetOrigin) {
+    return { ok: false, error: '修改 Base URL 后请重新填写 API Key 再测试' };
+  }
+  return { ok: true };
+}
+
 function list(db) {
   return (req, res) => {
     const list = aiConfigService.listConfigs(db, req.query.service_type);
-    response.success(res, list.map((config) => ({ ...config, api_key: '', has_api_key: !!config.api_key })));
+    response.success(res, list.map(sanitizeConfig));
   };
 }
 
@@ -14,7 +67,7 @@ function get(db) {
     if (isNaN(id)) return response.badRequest(res, '无效的配置ID');
     const config = aiConfigService.getConfig(db, id);
     if (!config) return response.notFound(res, '配置不存在');
-    response.success(res, config);
+    response.success(res, sanitizeConfig(config));
   };
 }
 
@@ -42,7 +95,7 @@ function create(db, log, cfg) {
         ...body,
         model: body.model ?? [],
       });
-      response.created(res, config);
+      response.created(res, sanitizeConfig(config));
     } catch (err) {
       log.errorw('Create AI config failed', { error: err.message });
       response.internalError(res, '创建失败');
@@ -67,7 +120,7 @@ function update(db, log, cfg) {
 
     const config = aiConfigService.updateConfig(db, log, id, body);
     if (!config) return response.notFound(res, '配置不存在');
-    response.success(res, config);
+    response.success(res, sanitizeConfig(config));
   };
 }
 
@@ -105,9 +158,15 @@ function bulkUpdateKey(db, log, cfg) {
 
 function testConnection(db, log) {
   return async (req, res) => {
-    const saved = req.body?.config_id ? aiConfigService.getConfig(db, Number(req.body.config_id)) : null;
-    const body = { ...saved, ...req.body };
-    if (!body.api_key && saved) body.api_key = saved.api_key;
+    const reqBody = req.body || {};
+    const saved = reqBody.config_id ? aiConfigService.getConfig(db, Number(reqBody.config_id)) : null;
+    const body = { ...saved, ...reqBody };
+    const reusingSavedKey = !reqBody.api_key && !!saved?.api_key;
+    if (reusingSavedKey) {
+      const originCheck = assertSameOriginWhenReusingSecret(saved.base_url, body.base_url);
+      if (!originCheck.ok) return response.badRequest(res, originCheck.error);
+      body.api_key = saved.api_key;
+    }
     if (!body.base_url || !body.api_key) {
       return response.badRequest(res, '缺少 base_url 或 api_key');
     }
@@ -131,9 +190,15 @@ function testConnection(db, log) {
 
 function fetchModels(db, log) {
   return async (req, res) => {
-    const saved = req.body?.config_id ? aiConfigService.getConfig(db, Number(req.body.config_id)) : null;
-    const body = { ...saved, ...req.body };
-    if (!body.api_key && saved) body.api_key = saved.api_key;
+    const reqBody = req.body || {};
+    const saved = reqBody.config_id ? aiConfigService.getConfig(db, Number(reqBody.config_id)) : null;
+    const body = { ...saved, ...reqBody };
+    const reusingSavedKey = !reqBody.api_key && !!saved?.api_key;
+    if (reusingSavedKey) {
+      const originCheck = assertSameOriginWhenReusingSecret(saved.base_url, body.base_url);
+      if (!originCheck.ok) return response.badRequest(res, originCheck.error);
+      body.api_key = saved.api_key;
+    }
     if (!body.base_url || !body.api_key) {
       return response.badRequest(res, '缺少 base_url 或 api_key');
     }
@@ -154,24 +219,44 @@ function fetchModels(db, log) {
 }
 
 /** ModelArk / 方舟私有资产库：代理调用 CreateAssetGroup、ListAssets 等（与官方 Action 名一致） */
-function modelArkAsset(log) {
+function modelArkAsset(db, log) {
   return async (req, res) => {
     const body = req.body || {};
     const action = (body.action || '').toString().trim();
+    const saved = body.config_id ? aiConfigService.getConfig(db, Number(body.config_id)) : null;
+    let savedSettings = {};
+    if (saved?.settings) {
+      try {
+        const parsed = typeof saved.settings === 'string' ? JSON.parse(saved.settings) : saved.settings;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) savedSettings = parsed;
+      } catch (_) {}
+    }
+    const targetBaseUrl = body.base_url || saved?.base_url;
+    const reusingSavedCred = !!saved && (
+      (!body.api_key && !!saved.api_key) ||
+      (!body.access_key_id && !!savedSettings.access_key_id) ||
+      (!body.secret_access_key && !!savedSettings.secret_access_key)
+    );
+    if (reusingSavedCred && body.base_url) {
+      const originCheck = assertSameOriginWhenReusingSecret(saved.base_url, targetBaseUrl);
+      if (!originCheck.ok) return response.badRequest(res, originCheck.error);
+    }
     try {
+      const { assertSafeEndpointUrl } = require('../utils/remoteUrlGuard');
+      await assertSafeEndpointUrl(targetBaseUrl, { allowLoopback: true, rejectSelfPort: true });
       const modelArkAssetProxyService = require('../services/modelArkAssetProxyService');
       const data = await modelArkAssetProxyService.callModelArkAsset(
         {
-          base_url: body.base_url,
-          api_key: body.api_key,
+          base_url: targetBaseUrl,
+          api_key: body.api_key || saved?.api_key,
           action,
           body: body.payload,
           path_mode: body.path_mode,
           http_method: body.http_method,
           api_version: body.api_version,
           auth_mode: body.auth_mode,
-          access_key_id: body.access_key_id,
-          secret_access_key: body.secret_access_key,
+          access_key_id: body.access_key_id || savedSettings?.access_key_id,
+          secret_access_key: body.secret_access_key || savedSettings?.secret_access_key,
           sign_region: body.sign_region,
           sign_service: body.sign_service,
           session_token: body.session_token,
@@ -188,15 +273,27 @@ function modelArkAsset(log) {
   };
 }
 
-/** 即梦2角色认证：代理 GET 素材列表（表单未保存也可用当前填写的网关与 Token） */
-function listJimeng2MaterialAssets(log) {
+/** 即梦2角色认证：代理 GET 素材列表（表单未保存也可用当前填写的网关与 Token；编辑态可传 config_id 复用库内密钥） */
+function listJimeng2MaterialAssets(db, log) {
   return async (req, res) => {
     const body = req.body || {};
-    const base_url = (body.base_url || '').toString().trim().replace(/\/$/, '');
+    const saved = body.config_id ? aiConfigService.getConfig(db, Number(body.config_id)) : null;
+    const base_url = (body.base_url || saved?.base_url || '').toString().trim().replace(/\/$/, '');
     const { normalizeMaterialHubToken } = require('../services/jimengMaterialHubService');
-    let api_key = normalizeMaterialHubToken(body.api_key || '');
+    const reusingSavedToken = !body.api_key && !!saved?.api_key;
+    if (reusingSavedToken && body.base_url) {
+      const originCheck = assertSameOriginWhenReusingSecret(saved.base_url, base_url);
+      if (!originCheck.ok) return response.badRequest(res, originCheck.error);
+    }
+    let api_key = normalizeMaterialHubToken(body.api_key || saved?.api_key || '');
     if (!base_url || !api_key) {
       return response.badRequest(res, '请先填写网关 URL 与 Token');
+    }
+    try {
+      const { assertSafeEndpointUrl } = require('../utils/remoteUrlGuard');
+      await assertSafeEndpointUrl(base_url, { allowLoopback: true, rejectSelfPort: true });
+    } catch (err) {
+      return response.badRequest(res, err.message || '网关地址不合法');
     }
     const jimengMaterialHubService = require('../services/jimengMaterialHubService');
     const ctx = { baseUrl: base_url, token: api_key };
@@ -227,8 +324,8 @@ module.exports = function aiConfigRoutes(db, log, cfg) {
     delete: remove(db, log, cfg),
     testConnection: testConnection(db, log),
     fetchModels: fetchModels(db, log),
-    listJimeng2MaterialAssets: listJimeng2MaterialAssets(log),
-    modelArkAsset: modelArkAsset(log),
+    listJimeng2MaterialAssets: listJimeng2MaterialAssets(db, log),
+    modelArkAsset: modelArkAsset(db, log),
     bulkUpdateKey: bulkUpdateKey(db, log, cfg),
   };
 };

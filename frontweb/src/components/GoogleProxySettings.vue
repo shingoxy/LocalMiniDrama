@@ -1,7 +1,7 @@
 <template>
   <div v-loading="loading" class="google-proxy-settings">
     <div class="gp-header">
-      <div class="gp-title">🌐 Google API 代理设置</div>
+      <div class="gp-title">🌐 Google / Grok (xAI) API 代理设置</div>
       <el-tag v-if="form.enabled && form.host && form.port" type="success" size="small">
         已启用专用代理
       </el-tag>
@@ -17,7 +17,7 @@
     </div>
 
     <p class="gp-desc">
-      默认约束所有 Google API（Gemini 文本 / 视觉 / 图片 / Omni Flash 视频及视频下载）必须通过代理访问，不影响 DeepSeek、火山引擎、通义、本地 ComfyUI 等其他服务。
+      默认约束所有 Google API（Gemini 文本 / 视觉 / 图片 / Omni Flash 视频及视频下载）与 Grok (xAI) API（模型列表 / 文本 / 视频生成与轮询 / 视频下载）必须通过同一个代理访问，不影响 DeepSeek、火山引擎、通义、本地 ComfyUI 等其他服务。
     </p>
 
     <el-alert
@@ -26,14 +26,14 @@
       :closable="false"
       show-icon
       style="margin-bottom: 16px"
-      :title="`当前未填写专用代理，Google 请求将回退使用系统环境代理：${statusMeta.env_proxy_preview}。填写下方地址保存后将优先使用此处配置。`"
+      :title="`当前未填写专用代理，Google 与 Grok (xAI) 请求将回退使用系统环境代理：${statusMeta.env_proxy_preview}。填写下方地址保存后将优先使用此处配置。`"
     />
 
-    <el-form :model="form" label-width="136px" class="gp-form">
-      <el-form-item label="Google 默认走代理">
+    <el-form :model="form" label-width="190px" class="gp-form">
+      <el-form-item label="Google / Grok 默认走代理">
         <el-switch v-model="form.enabled" />
         <span class="gp-inline-tip">
-          开启后，未配置代理地址时将阻止直连 Google 并提示先配置代理
+          开启后，未配置代理地址时将阻止直连 Google 与 Grok (xAI) 并提示先配置代理
         </span>
       </el-form-item>
 
@@ -123,9 +123,9 @@
     <div class="gp-tip-box">
       <div class="gp-tip-title">📌 约束与安全说明</div>
       <ul class="gp-tip-list">
-        <li><b>生效域名：</b><code>generativelanguage.googleapis.com</code>、<code>*.googleapis.com</code>、<code>*.googleusercontent.com</code>、<code>ai.google.dev</code>。</li>
-        <li><b>实时生效：</b>保存后立即作用于文本、视觉识图、原生生图、Omni Flash 视频及视频下载，无需重启服务。</li>
-        <li><b>连通性测试：</b>仅向 Google API 元数据地址发起无 Key 探测，不消耗任何模型额度；若返回 407 说明代理用户名/密码错误。</li>
+        <li><b>生效域名：</b>Google：<code>generativelanguage.googleapis.com</code>、<code>*.googleapis.com</code>、<code>*.googleusercontent.com</code>、<code>ai.google.dev</code>；Grok：<code>api.x.ai</code>、<code>*.x.ai</code>。</li>
+        <li><b>实时生效：</b>保存后立即作用于 Google 的文本、视觉识图、原生生图、Omni Flash 视频及视频下载，以及 Grok 的模型列表、文本、视频生成与轮询、视频下载，无需重启服务。</li>
+        <li><b>连通性测试：</b>仅向 Google API 元数据地址发起无 Key 探测，不消耗任何模型额度；若返回 407 说明代理用户名/密码错误。同一代理配置同时用于 Grok 请求。</li>
         <li><b>密码安全：</b>密码仅保存在本机 SQLite 数据库中，接口不回传明文，后端日志自动脱敏。</li>
       </ul>
     </div>
@@ -188,7 +188,7 @@ async function load() {
     const data = await googleProxyAPI.get()
     applyServerData(data)
   } catch (e) {
-    ElMessage.error('加载 Google 代理配置失败：' + (e?.message || ''))
+    ElMessage.error('加载代理配置失败：' + (e?.message || ''))
   } finally {
     loading.value = false
   }
@@ -248,7 +248,7 @@ async function onSave() {
   try {
     const saved = await googleProxyAPI.update(payload)
     applyServerData(saved)
-    ElMessage.success('Google 代理配置已保存')
+    ElMessage.success('代理配置已保存')
   } catch (e) {
     ElMessage.error('保存失败：' + (e?.message || ''))
   } finally {

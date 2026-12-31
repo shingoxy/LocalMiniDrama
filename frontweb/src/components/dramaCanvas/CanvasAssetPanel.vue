@@ -197,7 +197,7 @@ async function loadCandidates() {
   const field = { character: 'character_id', scene: 'scene_id', prop: 'prop_id' }[props.kind]
   if (!field || !props.entity?.id || !props.entity?.drama_id) { candidates.value = []; return }
   try {
-    const result = await imagesAPI.list({ drama_id: props.entity.drama_id, [field]: props.entity.id, engine: 'comfyui', model_key: 'local:qwen-image-2.1', status: 'completed', page_size: 10 })
+    const result = await imagesAPI.list({ drama_id: props.entity.drama_id, [field]: props.entity.id, engine: 'comfyui', status: 'completed', page_size: 10 })
     if (request === candidateRequest) candidates.value = result.items || []
   } catch (e) { if (request === candidateRequest) ElMessage.warning(e?.message || '候选图片加载失败') }
 }

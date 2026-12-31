@@ -569,15 +569,17 @@ export const useGenerationTaskStore = defineStore('generationTask', () => {
         if (t.type !== 'character_generation') continue
         if (recoveredTaskIds.value.has(t.id)) continue
         if (pollPromises.value.has(t.id)) continue
+        // 角色提取是全剧级任务，恢复时也挂到 0 号作用域，切换分集仍能看到全剧提取 loading
         const meta = {
           dramaId,
-          episodeId,
+          episodeId: 0,
           dramaTitle,
-          episodeNumber,
+          episodeNumber: null,
           resourceType: GEN_RESOURCE.EXTRACT_CHARACTERS,
-          resourceId: Number(episodeId),
-          label: `${epLabel} 提取角色`,
+          resourceId: 0,
+          label: dramaTitle ? `${dramaTitle} · 全剧 提取角色` : '全剧 提取角色',
           taskId: t.id,
+          scope: 'drama',
         }
         _recoverAttachTask(t.id, meta, () => callbacks.onDramaRefresh?.(), pollOpts)
         break

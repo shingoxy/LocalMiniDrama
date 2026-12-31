@@ -1,9 +1,55 @@
 // 与 Go pkg/ai + application/services/ai_service 对齐：读取 ai_service_configs，调用 OpenAI 兼容的 chat completions
 const aiConfigService = require('./aiConfigService');
-const { applyDeepSeekChatOptions } = require('./deepseekConfig');
+const { applyDeepSeekChatOptions, isDeepSeekOfficialConfig, parseSettings } = require('./deepseekConfig');
 const googleProxyService = require('./googleProxyService');
+const contentModeService = require('./contentModeService');
 const https = require('https');
 const http = require('http');
+
+// 非 DeepSeek 官方的 OpenAI 兼容服务（如本地 Strata）透传 reasoning_effort；
+// 未显式指定时，若 max_tokens <= 800（短提示词/快照/锚点），自动降为 none 防思考链挤截正文
+function applyOpenAICompatReasoningEffort(config, body, options = {}) {
+  if (isDeepSeekOfficialConfig(config)) return body;
+  const overrideRaw = options?.reasoning_effort;
+  const settings = parseSettings(config?.settings);
+  const rawEffort = overrideRaw != null && overrideRaw !== '' ? overrideRaw : settings?.reasoning_effort;
+  if (rawEffort == null || rawEffort === '') return body;
+  let effort = String(rawEffort).trim().toLowerCase();
+  if (!['none', 'low', 'medium', 'high', 'xhigh'].includes(effort)) return body;
+  const hasExplicitOverride = overrideRaw != null && overrideRaw !== '';
+  if (
+    !hasExplicitOverride &&
+    effort !== 'none' &&
+    body?.max_tokens != null &&
+    Number.isFinite(Number(body.max_tokens)) &&
+    Number(body.max_tokens) <= 800
+  ) {
+    effort = 'none';
+  }
+  return { ...body, reasoning_effort: effort };
+}
+
+// 识别本机回环推理服务（如 Strata / Ollama / llama-server），用于串行排队和放宽静默超时
+function isLocalEndpointUrl(rawUrl) {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  } catch (_) {
+    return false;
+  }
+}
+
+// 本地单槽推理串行队列：防止并发打爆单卡服务或排队期间误触发静默超时
+let localTextChain = Promise.resolve();
+function withLocalTextQueue(url, signal, fn) {
+  if (!isLocalEndpointUrl(url)) return fn();
+  const run = localTextChain.then(() => {
+    if (signal?.aborted) throw new Error('Local generation cancelled');
+    return fn();
+  });
+  localTextChain = run.catch(() => {});
+  return run;
+}
 
 /**
  * 非流式 POST，发送 JSON body，等待完整 HTTP 响应后返回。
@@ -121,8 +167,11 @@ function postJSONWithTimeout(url, headers, body, timeoutMs = 600000, db = null) 
  * 彻底解决分镜等长耗时任务的 "fetch failed / timeout" 问题。
  * silenceTimeoutMs：连续多少毫秒无任何数据才判定超时（默认 60 秒）。
  */
-function postJSONStream(url, headers, body, silenceTimeoutMs = 60000, onProgress = null, db = null) {
+function postJSONStream(url, headers, body, silenceTimeoutMs = 60000, onProgress = null, db = null, signal = null) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      return reject(new Error('Local generation cancelled'));
+    }
     const parsed = new URL(url);
     const mod = parsed.protocol === 'https:' ? https : http;
     const proxyAgent = googleProxyService.getAgentForUrl(url, db);
@@ -146,23 +195,48 @@ function postJSONStream(url, headers, body, silenceTimeoutMs = 60000, onProgress
     };
 
     let silenceTimer = null;
+    let settled = false;
+    let req = null;
+    const cleanup = () => {
+      if (silenceTimer) {
+        clearTimeout(silenceTimer);
+        silenceTimer = null;
+      }
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const finishResolve = (val) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(val);
+    };
+    const finishReject = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    const onAbort = () => {
+      const cancelErr = new Error('Local generation cancelled');
+      req?.destroy(cancelErr);
+      finishReject(cancelErr);
+    };
     const resetSilenceTimer = () => {
       if (silenceTimer) clearTimeout(silenceTimer);
       silenceTimer = setTimeout(() => {
-        req.destroy();
-        reject(new Error(`AI stream silence timeout after ${silenceTimeoutMs}ms`));
+        req?.destroy();
+        finishReject(new Error(`AI stream silence timeout after ${silenceTimeoutMs}ms`));
       }, silenceTimeoutMs);
     };
 
-    const req = mod.request(options, (res) => {
+    req = mod.request(options, (res) => {
       const statusCode = res.statusCode;
       // 非 2xx 时先读完整 body 再报错（可能是 JSON 错误信息）
       if (statusCode < 200 || statusCode >= 300) {
         const errChunks = [];
         res.on('data', (c) => errChunks.push(c));
         res.on('end', () => {
-          clearTimeout(silenceTimer);
-          reject(new Error(`HTTP ${statusCode}: ${Buffer.concat(errChunks).toString('utf-8').slice(0, 500)}`));
+          finishReject(new Error(`HTTP ${statusCode}: ${Buffer.concat(errChunks).toString('utf-8').slice(0, 500)}`));
         });
         return;
       }
@@ -198,14 +272,12 @@ function postJSONStream(url, headers, body, silenceTimeoutMs = 60000, onProgress
         }
       });
 
-      res.on('end', () => {
-        clearTimeout(silenceTimer);
-        resolve({ status: statusCode, body: accumulated });
-      });
-      res.on('error', (e) => { clearTimeout(silenceTimer); reject(e); });
+      res.on('end', () => finishResolve({ status: statusCode, body: accumulated }));
+      res.on('error', (e) => finishReject(e));
     });
 
-    req.on('error', (e) => { clearTimeout(silenceTimer); reject(e); });
+    signal?.addEventListener('abort', onAbort, { once: true });
+    req.on('error', (e) => finishReject(e));
     resetSilenceTimer(); // 连接建立阶段也需要计时
     req.write(bodyStr);
     req.end();
@@ -418,10 +490,11 @@ async function generateText(db, log, serviceType, userPrompt, systemPrompt, opti
     }
   }
 
+  const effectiveSystemPrompt = contentModeService.applyContentModeToPrompt(db, systemPrompt, options);
   let body = {
     model,
     messages: [
-      ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
+      ...(effectiveSystemPrompt ? [{ role: 'system', content: effectiveSystemPrompt }] : []),
       { role: 'user', content: userPrompt },
     ],
     temperature: Number(temperature),
@@ -429,8 +502,16 @@ async function generateText(db, log, serviceType, userPrompt, systemPrompt, opti
     ...(json_mode ? { response_format: { type: 'json_object' } } : {}),
   };
   body = applyDeepSeekChatOptions(config, body);
+  body = applyOpenAICompatReasoningEffort(config, body, options);
   const startMs = Date.now();
-  log.info('AI generateText request', { url: url.slice(0, 60), model, max_tokens: finalMaxTokens ?? '(model default)', json_mode, stream: true });
+  log.info('AI generateText request', {
+    url: url.slice(0, 60),
+    model,
+    max_tokens: finalMaxTokens ?? '(model default)',
+    reasoning_effort: body.reasoning_effort ?? '(default)',
+    json_mode,
+    stream: true,
+  });
   const onProgress = (receivedLen, event, accumulated) => {
     if (event === 'first_token') {
       log.info('AI stream first token', { model, ttft_ms: Date.now() - startMs });
@@ -441,16 +522,20 @@ async function generateText(db, log, serviceType, userPrompt, systemPrompt, opti
     // 调用者提供的流式回调（如分镜增量解析），传入当前已积累的完整文本
     if (streamCallback && accumulated) streamCallback(accumulated);
   };
+  const silenceMs = options.silence_timeout_ms != null
+    ? Number(options.silence_timeout_ms)
+    : (isLocalEndpointUrl(url) ? 180000 : 60000);
   const send = (b) =>
-    postJSONStream(url, { Authorization: 'Bearer ' + (config.api_key || '') }, b, 60000, onProgress, db);
-  let res;
-  try {
-    res = await send(body);
-  } catch (e) {
-    // max_tokens 超厂商上限（如火山方舟 12288）：按上限或去掉该参数重试一次
-    if (!isMaxTokensParamError(e.message)) throw e;
-    res = await retryTextAfterMaxTokensError({ log, tag: 'AI generateText', model, error: e, body, send });
-  }
+    postJSONStream(url, { Authorization: 'Bearer ' + (config.api_key || '') }, b, silenceMs, onProgress, db, options.signal || null);
+  const res = await withLocalTextQueue(url, options.signal || null, async () => {
+    try {
+      return await send(body);
+    } catch (e) {
+      // max_tokens 超厂商上限（如火山方舟 12288）：按上限或去掉该参数重试一次
+      if (!isMaxTokensParamError(e.message)) throw e;
+      return retryTextAfterMaxTokensError({ log, tag: 'AI generateText', model, error: e, body, send });
+    }
+  });
   // 流式模式下 res.body 已是拼接好的完整文本内容（非 JSON）
   const content = res.body;
   const elapsedMs = Date.now() - startMs;
@@ -524,10 +609,11 @@ async function streamGenerateText(db, log, serviceType, userPrompt, systemPrompt
     }
   }
 
+  const effectiveSystemPrompt = contentModeService.applyContentModeToPrompt(db, systemPrompt, options);
   let body = {
     model,
     messages: [
-      ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
+      ...(effectiveSystemPrompt ? [{ role: 'system', content: effectiveSystemPrompt }] : []),
       { role: 'user', content: userPrompt },
     ],
     temperature: Number(temperature),
@@ -535,12 +621,16 @@ async function streamGenerateText(db, log, serviceType, userPrompt, systemPrompt
     ...(json_mode ? { response_format: { type: 'json_object' } } : {}),
   };
   body = applyDeepSeekChatOptions(config, body);
-  const silenceMs = options.silence_timeout_ms != null ? Number(options.silence_timeout_ms) : 120000;
+  body = applyOpenAICompatReasoningEffort(config, body, options);
+  const silenceMs = options.silence_timeout_ms != null
+    ? Number(options.silence_timeout_ms)
+    : (isLocalEndpointUrl(url) ? 180000 : 120000);
   const startMs = Date.now();
   log.info('AI streamGenerateText request', {
     url: url.slice(0, 60),
     model,
     max_tokens: finalMaxTokens ?? '(model default)',
+    reasoning_effort: body.reasoning_effort ?? '(default)',
     json_mode,
     stream: true,
   });
@@ -556,14 +646,15 @@ async function streamGenerateText(db, log, serviceType, userPrompt, systemPrompt
   };
   const send = (b) =>
     postJSONStream(url, { Authorization: 'Bearer ' + (config.api_key || '') }, b, silenceMs, onProgress, db);
-  let res;
-  try {
-    res = await send(body);
-  } catch (e) {
-    // max_tokens 超厂商上限（如火山方舟 12288）：按上限或去掉该参数重试一次
-    if (!isMaxTokensParamError(e.message)) throw e;
-    res = await retryTextAfterMaxTokensError({ log, tag: 'AI streamGenerateText', model, error: e, body, send });
-  }
+  const res = await withLocalTextQueue(url, options.signal || null, async () => {
+    try {
+      return await send(body);
+    } catch (e) {
+      // max_tokens 超厂商上限（如火山方舟 12288）：按上限或去掉该参数重试一次
+      if (!isMaxTokensParamError(e.message)) throw e;
+      return retryTextAfterMaxTokensError({ log, tag: 'AI streamGenerateText', model, error: e, body, send });
+    }
+  });
   const content = res.body;
   if (!content) {
     throw new Error('AI 返回内容为空');
@@ -577,19 +668,26 @@ async function streamGenerateText(db, log, serviceType, userPrompt, systemPrompt
  * 优先顺序：ref_image → local_path → image_url → extra_images[0]
  */
 function resolveEntityImageSource(entity, cfg) {
-  const storagePath = (() => {
-    const raw = cfg?.storage?.local_path || './data/storage';
-    return require('path').isAbsolute(raw) ? raw : require('path').join(process.cwd(), raw);
-  })();
+  const { getStorageRoot, resolveContainedStorageFile, safeDecodeStaticRel } = require('../utils/storagePathGuard');
+  const storagePath = getStorageRoot(cfg);
+  const toContained = (val) => {
+    const raw = String(val || '').trim();
+    if (!raw) return null;
+    const rel = raw.startsWith('/static/') ? safeDecodeStaticRel(raw.slice('/static/'.length)) : raw;
+    if (!rel) return null;
+    return resolveContainedStorageFile(storagePath, rel, { allowAbsolute: false, requireFile: true });
+  };
 
   // 用户手动上传的参考图优先
   if (entity.ref_image) {
     const ref = String(entity.ref_image);
     if (ref.startsWith('http')) return { imageUrl: ref, isLocal: false };
-    return { localAbsPath: require('path').join(storagePath, ref), isLocal: true };
+    const abs = toContained(ref);
+    if (abs) return { localAbsPath: abs, isLocal: true };
   }
   if (entity.local_path) {
-    return { localAbsPath: require('path').join(storagePath, entity.local_path), isLocal: true };
+    const abs = toContained(entity.local_path);
+    if (abs) return { localAbsPath: abs, isLocal: true };
   }
   if (entity.image_url && String(entity.image_url).startsWith('http')) {
     return { imageUrl: entity.image_url, isLocal: false };
@@ -602,7 +700,8 @@ function resolveEntityImageSource(entity, cfg) {
     if (Array.isArray(extras) && extras[0]) {
       const first = extras[0];
       if (String(first).startsWith('http')) return { imageUrl: first, isLocal: false };
-      return { localAbsPath: require('path').join(storagePath, first), isLocal: true };
+      const abs = toContained(first);
+      if (abs) return { localAbsPath: abs, isLocal: true };
     }
   } catch (_) {}
   return null;
@@ -632,15 +731,20 @@ async function generateTextWithVision(db, log, serviceType, userPrompt, systemPr
       imageLogInfo = { image_type: 'url', image_url: imageUrlForApi.slice(0, 100) };
     }
   } else if (imageSource.localAbsPath) {
-    if (!fs.existsSync(imageSource.localAbsPath)) {
-      throw new Error(`图片文件不存在：${imageSource.localAbsPath}`);
+    const { getStorageRoot, resolveContainedStorageFile } = require('../utils/storagePathGuard');
+    const safePath = resolveContainedStorageFile(getStorageRoot(), imageSource.localAbsPath, {
+      allowAbsolute: true,
+      requireFile: true,
+    });
+    if (!safePath) {
+      throw new Error(`图片文件不存在或超出素材目录边界：${imageSource.localAbsPath}`);
     }
-    const buf = fs.readFileSync(imageSource.localAbsPath);
-    const ext = path.extname(imageSource.localAbsPath).toLowerCase();
+    const buf = fs.readFileSync(safePath);
+    const ext = path.extname(safePath).toLowerCase();
     const mimeMap = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif' };
     const mime = mimeMap[ext] || 'image/jpeg';
     imageUrlForApi = `data:${mime};base64,${buf.toString('base64')}`;
-    imageLogInfo = { image_type: 'local_file', image_path: imageSource.localAbsPath, image_size_kb: Math.round(buf.length / 1024), image_mime: mime };
+    imageLogInfo = { image_type: 'local_file', image_path: safePath, image_size_kb: Math.round(buf.length / 1024), image_mime: mime };
   } else {
     throw new Error('imageSource 必须包含 imageUrl 或 localAbsPath');
   }
@@ -670,10 +774,11 @@ async function generateTextWithVision(db, log, serviceType, userPrompt, systemPr
   // o1/o3/o4 系列推理模型不支持 temperature，且 system role 需改为 developer role
   const isReasoningModel = /^o\d/i.test(model);
   const systemRole = isReasoningModel ? 'developer' : 'system';
+  const effectiveSystemPrompt = contentModeService.applyContentModeToPrompt(db, systemPrompt, options);
 
   // 推理模型把 system 内容并入 user 消息前缀（部分代理不识别 developer role）
-  const mergedUserText = (systemPrompt && isReasoningModel)
-    ? `${systemPrompt}\n\n${userPrompt}`
+  const mergedUserText = (effectiveSystemPrompt && isReasoningModel)
+    ? `${effectiveSystemPrompt}\n\n${userPrompt}`
     : userPrompt;
 
   // OpenAI vision 消息格式
@@ -681,7 +786,7 @@ async function generateTextWithVision(db, log, serviceType, userPrompt, systemPr
   const body = {
     model,
     messages: [
-      ...(systemPrompt && !isReasoningModel ? [{ role: systemRole, content: systemPrompt }] : []),
+      ...(effectiveSystemPrompt && !isReasoningModel ? [{ role: systemRole, content: effectiveSystemPrompt }] : []),
       {
         role: 'user',
         content: [
@@ -768,7 +873,7 @@ async function extractDescriptionFromImage(db, log, entityType, imageUrl, entity
       prompts.user(entityName),
       prompts.system,
       imageSource,
-      { max_tokens: 2000 },
+      { max_tokens: 2000, skipContentMode: true },
     );
     // 检测模型因安全策略拒绝描述真人的回答
     if (isRefusalResponse(result)) {
@@ -816,6 +921,7 @@ module.exports = {
   EXTRACT_PROMPTS,
   isRefusalResponse,
   postJSONWithTimeout,
+  isLocalEndpointUrl,
   isMaxTokensParamError,
   parseMaxTokensLimitFromError,
   clampMaxTokensInBody,

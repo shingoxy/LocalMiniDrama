@@ -21,7 +21,7 @@ import { buildExtractTaskMeta, isEpisodeExtractRunning } from '@/composables/use
  * @param {object} deps.dramaAPI
  */
 export function useScenes(deps) {
-  const { store, dramaId, currentEpisodeId, getSelectedStyle, scriptLanguage, loadDrama, pollTask, pollUntilResourceHasImage, hasAssetImage, dramaAPI } = deps
+  const { store, dramaId, currentEpisodeId, getSelectedStyle, getSkipAiOnImageGen = () => false, getSceneUseQuadGrid = () => false, scriptLanguage, loadDrama, pollTask, pollUntilResourceHasImage, hasAssetImage, dramaAPI } = deps
   const genStore = useGenerationTaskStore()
 
   function buildSceneImageMeta(scene) {
@@ -64,6 +64,12 @@ export function useScenes(deps) {
     isEpisodeExtractRunning(genStore, dramaId.value, currentEpisodeId.value, GEN_RESOURCE.EXTRACT_SCENES)
   )
   const generatingSceneIds = reactive(new Set())
+  const batchScenePromptRunning = ref(false)
+  const batchScenePromptStopping = ref(false)
+  const batchScenePromptProgress = ref({ current: 0, total: 0, failed: 0 })
+  const batchSceneImageRunning = ref(false)
+  const batchSceneImageStopping = ref(false)
+  const batchSceneImageProgress = ref({ current: 0, total: 0, failed: 0, label: '' })
 
   // ── 场景库状态 ────────────────────────────────────────
   const showSceneLibrary = ref(false)
@@ -310,7 +316,62 @@ export function useScenes(deps) {
     }
   }
 
-  async function onGenerateSceneImage(scene, useQuadGrid = false) {
+  async function onBatchGenerateScenePrompts(useQuadGrid, { forceAll = false, silent = false } = {}) {
+    if (batchScenePromptRunning.value) return { ok: false, skipped: true }
+    const quad = useQuadGrid != null ? !!useQuadGrid : !!getSceneUseQuadGrid()
+    const field = quad ? 'polished_prompt' : 'polished_prompt_single'
+    const modeLabel = quad ? '四宫格' : '单图'
+    const list = store.currentEpisode?.scenes ?? store.drama?.scenes ?? []
+    if (!list.length) {
+      if (!silent) ElMessage.info('暂无场景')
+      return { ok: true, total: 0, failed: 0 }
+    }
+    let todo = forceAll ? [...list] : list.filter((s) => !String(s[field] || '').trim())
+    if (!todo.length && !silent) {
+      try {
+        await ElMessageBox.confirm(
+          `全部 ${list.length} 个场景均已有${modeLabel}提示词，是否全部重新生成？`,
+          `批量生成场景${modeLabel}提示词`,
+          { confirmButtonText: '重新生成', cancelButtonText: '取消', type: 'info' }
+        )
+        todo = [...list]
+      } catch {
+        return { ok: true, cancelled: true, total: 0, failed: 0 }
+      }
+    }
+    if (!todo.length) return { ok: true, total: 0, failed: 0 }
+
+    batchScenePromptRunning.value = true
+    batchScenePromptStopping.value = false
+    batchScenePromptProgress.value = { current: 0, total: todo.length, failed: 0 }
+    let failed = 0
+    let current = 0
+    try {
+      for (const s of todo) {
+        if (batchScenePromptStopping.value) break
+        try {
+          await sceneAPI.generatePrompt(s.id, undefined, getSelectedStyle(), quad ? undefined : 'single')
+        } catch (e) {
+          failed++
+          if (!silent) ElMessage.error(`场景「${s.location || s.id}」提示词失败：${e.message || e}`)
+        }
+        current++
+        batchScenePromptProgress.value = { current, total: todo.length, failed }
+      }
+      await loadDrama()
+      if (!silent) {
+        if (batchScenePromptStopping.value) ElMessage.info('批量生成场景提示词已停止')
+        else if (failed === 0) ElMessage.success(`场景${modeLabel}提示词已生成（共 ${current} 个）`)
+        else ElMessage.warning(`场景${modeLabel}提示词完成 ${current - failed}/${todo.length} 个，失败 ${failed} 个`)
+      }
+      return { ok: failed === 0, total: todo.length, current, failed, stopped: batchScenePromptStopping.value }
+    } finally {
+      batchScenePromptRunning.value = false
+      batchScenePromptStopping.value = false
+    }
+  }
+
+  async function onGenerateSceneImage(scene, useQuadGrid = false, { silent = false } = {}) {
     scene.errorMsg = ''
     scene.error_msg = ''
     const meta = buildSceneImageMeta(scene)
@@ -321,7 +382,8 @@ export function useScenes(deps) {
         scene_id: scene.id,
         model: undefined,
         style: getSelectedStyle(),
-        use_quad_grid: !!useQuadGrid
+        use_quad_grid: !!useQuadGrid,
+        ...(getSkipAiOnImageGen() ? { skip_ai_polish: true } : {}),
       })
       const taskId = res?.image_generation?.task_id ?? res?.task_id
       if (taskId) {
@@ -330,7 +392,7 @@ export function useScenes(deps) {
           scene.errorMsg = pollRes.error || '生成失败'
         } else if (pollRes?.status === 'completed') {
           await loadDrama()
-          ElMessage.success(pollRes.result?.result_usage === 'candidate' ? '场景候选已生成，请预览后选用' : '场景图片已生成')
+          if (!silent) ElMessage.success(pollRes.result?.result_usage === 'candidate' ? '场景候选已生成，请预览后选用' : '场景图片已生成')
         }
       } else {
         await loadDrama()
@@ -339,15 +401,69 @@ export function useScenes(deps) {
           const s = list.find((x) => Number(x.id) === Number(scene.id))
           return !!(s && (s.image_url || s.local_path))
         })
-        ElMessage.success('场景图片已生成')
+        if (!silent) ElMessage.success('场景图片已生成')
       }
+      return { ok: !scene.errorMsg }
     } catch (e) {
       console.error(e)
       scene.errorMsg = e.message || '生成失败'
-      ElMessage.error(e.message || '提交失败')
+      if (!silent) ElMessage.error(e.message || '提交失败')
+      return { ok: false, error: scene.errorMsg }
     } finally {
       generatingSceneIds.delete(scene.id)
       genStore.markDone(meta)
+    }
+  }
+
+  // 串行逐个生成场景图，遵循当前单图/四宫格勾选与 skip_ai_polish 开关
+  async function onBatchGenerateAllSceneImages(useQuadGrid, { forceAll = false, silent = false } = {}) {
+    if (batchSceneImageRunning.value) return { ok: false, skipped: true }
+    const quad = useQuadGrid != null ? !!useQuadGrid : !!getSceneUseQuadGrid()
+    const list = store.currentEpisode?.scenes ?? store.drama?.scenes ?? []
+    if (!list.length) {
+      if (!silent) ElMessage.info('暂无场景')
+      return { ok: true, total: 0, current: 0, failed: 0 }
+    }
+    let todo = forceAll ? [...list] : list.filter((s) => !hasAssetImage(s))
+    if (!todo.length) {
+      if (silent) return { ok: true, total: 0, current: 0, failed: 0 }
+      try {
+        await ElMessageBox.confirm(
+          `当前全部 ${list.length} 个场景均已有图片，是否全部重新生成？`,
+          '一键生成全部场景图',
+          { confirmButtonText: '全部重新生成', cancelButtonText: '取消', type: 'info' }
+        )
+        todo = [...list]
+      } catch {
+        return { ok: true, cancelled: true, total: 0, current: 0, failed: 0 }
+      }
+    }
+    if (!todo.length) return { ok: true, total: 0, current: 0, failed: 0 }
+
+    batchSceneImageRunning.value = true
+    batchSceneImageStopping.value = false
+    batchSceneImageProgress.value = { current: 0, total: todo.length, failed: 0, label: '' }
+    let failed = 0
+    let current = 0
+    try {
+      for (const s of todo) {
+        if (batchSceneImageStopping.value) break
+        batchSceneImageProgress.value = { current, total: todo.length, failed, label: s.location || String(s.id) }
+        const res = await onGenerateSceneImage(s, quad, { silent: true })
+        if (!res?.ok) failed++
+        current++
+        batchSceneImageProgress.value = { current, total: todo.length, failed, label: s.location || String(s.id) }
+      }
+      await loadDrama()
+      if (!silent) {
+        if (batchSceneImageStopping.value) ElMessage.info('一键生成全部场景图已停止')
+        else if (failed === 0) ElMessage.success(`全部场景图生成完成（共 ${current} 张）`)
+        else ElMessage.warning(`场景图完成 ${current - failed}/${todo.length} 张，失败 ${failed} 张`)
+      }
+      return { ok: failed === 0, total: todo.length, current, failed, stopped: batchSceneImageStopping.value }
+    } finally {
+      batchSceneImageRunning.value = false
+      batchSceneImageStopping.value = false
     }
   }
 
@@ -624,6 +740,14 @@ export function useScenes(deps) {
     onCloseSceneDialog,
     onDeleteScene,
     onGenerateSceneImage,
+    batchScenePromptRunning,
+    batchScenePromptStopping,
+    batchScenePromptProgress,
+    onBatchGenerateScenePrompts,
+    batchSceneImageRunning,
+    batchSceneImageStopping,
+    batchSceneImageProgress,
+    onBatchGenerateAllSceneImages,
     loadSceneLibraryList,
     debouncedLoadSceneLibrary,
     loadDramaAllSceneList,

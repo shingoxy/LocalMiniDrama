@@ -3,7 +3,8 @@ const { parseMetadata } = require('./storageLayout');
 const ImageRequestError = require('./imageRequestError');
 const PURPOSES = ['character', 'scene', 'prop', 'first', 'last', 'image'];
 const LOCAL = [
-  { key: 'local:qwen-image-2.1', model: 'qwen-image-2.1', label: '本地 Qwen-Image 2.1', local: true, references: 6, modes: ['t2i', 'edit'] },
+  { key: 'local:krea2', model: 'krea2', workflow_prefix: 'krea2', label: '本地 Krea 2 (Moody v3)', local: true, references: 6, modes: ['t2i', 'edit'] },
+  { key: 'local:qwen-image-2.1', model: 'qwen-image-2.1', workflow_prefix: 'qwen_image_21', label: '本地 Qwen-Image 2.1', local: true, references: 6, modes: ['t2i', 'edit'] },
 ].map(m => ({ ...m, provider: 'local_comfyui' }));
 function purpose(body) {
   if (body.character_id) return 'character';
@@ -51,7 +52,7 @@ function resolve(db, body) {
   const requested = body.model && catalog(db, use).find(m => m.model === body.model);
   if ((!explicit || explicit === 'auto') && body.model && !requested) throw new ImageRequestError('图片模型已停用或未配置，请重新选择；不会自动替换模型');
   const key = explicit && explicit !== 'auto' ? explicit : requested?.key || saved[use];
-  if (key === 'local:flux1-dev') throw new ImageRequestError('Flux 本地生图已移除，请选择 Qwen-Image 2.1');
+  if (key === 'local:flux1-dev') throw new ImageRequestError('Flux 本地生图已移除，请选择 Krea 2 或 Qwen-Image 2.1');
   const found = catalog(db, use).find(m => m.key === key);
   if (!found) throw new ImageRequestError('图片模型已停用或未配置，请重新选择；不会自动替换模型');
   return found;

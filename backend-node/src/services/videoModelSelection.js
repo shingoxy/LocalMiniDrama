@@ -1,8 +1,12 @@
 const aiConfigs = require('./aiConfigService');
-const LOCAL = { key: 'local:minimax-h3', provider: 'local_comfyui', model: 'minimax-h3', config_id: null, label: 'Local MiniMax H3', local: true };
+const LOCAL_TELA = { key: 'local:tela-minimax-h3', provider: 'local_tela', model: 'tela-minimax-h3', config_id: null, label: 'Local Tela MiniMax H3', local: true };
+const LOCAL_COMFY = { key: 'local:minimax-h3', provider: 'local_comfyui', model: 'minimax-h3', config_id: null, label: 'Local MiniMax H3 (ComfyUI)', local: true };
+const LOCAL = LOCAL_TELA;
+const LOCALS = [LOCAL_TELA, LOCAL_COMFY];
+const isLocalProvider = p => p === LOCAL_TELA.provider || p === LOCAL_COMFY.provider;
 function json(value, fallback = {}) { try { return typeof value === 'string' ? JSON.parse(value) : value || fallback; } catch { return fallback; } }
 function catalog(db) {
-  const models = [LOCAL];
+  const models = [...LOCALS];
   for (const c of aiConfigs.listConfigs(db, 'video').filter(c => c.is_active)) {
     for (const model of Array.isArray(c.model) ? c.model : [c.model]) {
       if (!model) continue;
@@ -32,11 +36,13 @@ function context(db, body) {
 }
 function resolve(db, body, ctx = context(db, body)) {
   // Local Draft is an explicit, temporary local request; it never selects a paid model.
-  if (body.local_draft === true) return LOCAL;
+  if (body.local_draft === true) return LOCAL_TELA;
   const { shot, episode, project } = ctx;
   if (shot?.video_model) {
-    return fromKey(db, shot.video_provider === LOCAL.provider ? LOCAL.key
-      : `cloud:${shot.video_config_id}:${encodeURIComponent(shot.video_model)}`);
+    const key = shot.video_provider === LOCAL_TELA.provider ? LOCAL_TELA.key
+      : shot.video_provider === LOCAL_COMFY.provider ? LOCAL_COMFY.key
+        : `cloud:${shot.video_config_id}:${encodeURIComponent(shot.video_model)}`;
+    return fromKey(db, key);
   }
   if (episode?.video_selection) return fromKey(db, episode.video_selection);
   if (project?.default_video_selection) return fromKey(db, project.default_video_selection);
@@ -46,10 +52,8 @@ function resolve(db, body, ctx = context(db, body)) {
     if (!selected) throw new Error('请求的视频模型未配置，禁止自动替换');
     return selected;
   }
-  const c = aiConfigs.listConfigs(db, 'video').find(c => c.is_active && c.is_default)
-    || aiConfigs.listConfigs(db, 'video').find(c => c.is_active);
-  if (!c) throw new Error('请设置 Project Default Video Model 或配置云视频模型');
-  return models.find(m => m.config_id === c.id && m.model === (c.default_model || c.model?.[0]));
+  // 默认回退至本机 Tela MiniMax H3，云模型需显式选择
+  return LOCAL_TELA;
 }
 function select(db, body) {
   const { scope, key } = body;
@@ -74,4 +78,4 @@ function select(db, body) {
     } else throw new Error('未知的模型选择范围');
   })();
 }
-module.exports = { LOCAL, json, catalog, fromKey, context, resolve, select };
+module.exports = { LOCAL, LOCAL_TELA, LOCAL_COMFY, LOCALS, isLocalProvider, json, catalog, fromKey, context, resolve, select };

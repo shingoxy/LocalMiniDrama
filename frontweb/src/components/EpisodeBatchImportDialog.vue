@@ -250,7 +250,7 @@ async function confirmImport() {
       episode_number: episode.episode_number,
       title: episode.title,
       script_content: episode.script_content,
-      description: null,
+      description: episode.script_content,
       duration: 0,
     })))
     ElMessage.success(`已导入 ${previewEpisodes.value.length} 集`)

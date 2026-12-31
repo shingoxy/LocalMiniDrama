@@ -4,21 +4,22 @@ const aiClient = require('./aiClient');
 const promptI18n = require('./promptI18n');
 const propService = require('./propService');
 const { safeParseAIJSON, extractFirstArray } = require('../utils/safeJson');
+const { resolveEpisodeSourceText } = require('../utils/episodeSourceText');
 let _cfg = null; // 由 extractPropsForEpisode 注入，供异步任务使用
 
 async function processPropExtraction(db, log, taskId, episodeId) {
   taskService.updateTaskStatus(db, taskId, 'processing', 0, '正在分析剧本...');
 
   const episode = db.prepare(
-    'SELECT id, drama_id, script_content FROM episodes WHERE id = ? AND deleted_at IS NULL'
+    'SELECT id, drama_id, description, script_content FROM episodes WHERE id = ? AND deleted_at IS NULL'
   ).get(Number(episodeId));
   if (!episode) {
     taskService.updateTaskError(db, taskId, '剧集不存在');
     return;
   }
 
-  const scriptContent = episode.script_content;
-  if (!scriptContent || !String(scriptContent).trim()) {
+  const scriptContent = resolveEpisodeSourceText(episode);
+  if (!scriptContent) {
     taskService.updateTaskError(db, taskId, '剧本内容为空');
     return;
   }
@@ -49,7 +50,9 @@ async function processPropExtraction(db, log, taskId, episodeId) {
   try {
     response = await aiClient.generateText(db, log, 'text', prompt, systemPrompt, {
       scene_key: 'prop_extraction',
-      max_tokens: 2000,
+      dramaId: episode.drama_id,
+      // 提高预算以兼容 high 思考模式，防止思考链占满预算导致道具 JSON 截断
+      max_tokens: 4096,
       temperature: 0.3,
     });
   } catch (err) {
@@ -73,6 +76,7 @@ async function processPropExtraction(db, log, taskId, episodeId) {
 
   const dramaId = episode.drama_id;
   const createdProps = [];
+  const pendingPropPrompts = [];
   for (const p of extractedProps) {
     const name = (p.name && String(p.name).trim()) || '';
     if (!name) continue;
@@ -106,15 +110,18 @@ async function processPropExtraction(db, log, taskId, episodeId) {
     });
     if (prop) {
       createdProps.push(prop);
-      // 若提取时没有生成 prompt，异步后台补生成
-      if (!prop.prompt && _cfg) {
-        setImmediate(() => {
-          propService.generatePropPromptOnly(db, log, _cfg, prop.id, undefined, undefined).catch((err) => {
-            log.warn('[提取道具] 预生成提示词失败', { prop_id: prop.id, error: err.message });
-          });
+      // 若提取时没有生成 prompt，收集后串行补生成
+      if (!prop.prompt && _cfg) pendingPropPrompts.push(prop.id);
+    }
+  }
+  if (pendingPropPrompts.length > 0) {
+    setImmediate(async () => {
+      for (const propId of pendingPropPrompts) {
+        await propService.generatePropPromptOnly(db, log, _cfg, propId, undefined, undefined).catch((err) => {
+          log.warn('[提取道具] 预生成提示词失败', { prop_id: propId, error: err.message });
         });
       }
-    }
+    });
   }
 
   taskService.updateTaskResult(db, taskId, {
@@ -133,10 +140,10 @@ async function processPropExtraction(db, log, taskId, episodeId) {
 function extractPropsForEpisode(db, log, episodeId, cfg) {
   if (cfg) _cfg = cfg;
   const episode = db.prepare(
-    'SELECT id, drama_id, script_content FROM episodes WHERE id = ? AND deleted_at IS NULL'
+    'SELECT id, drama_id, description, script_content FROM episodes WHERE id = ? AND deleted_at IS NULL'
   ).get(Number(episodeId));
   if (!episode) throw new Error('episode not found');
-  if (!episode.script_content || !String(episode.script_content).trim()) {
+  if (!resolveEpisodeSourceText(episode)) {
     throw new Error('剧集剧本内容为空，无法提取道具');
   }
 

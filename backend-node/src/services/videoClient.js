@@ -2081,17 +2081,27 @@ async function callGeminiVideoApi(config, log, opts, db = null) {
       const afterStatic = imgUrl.split('/static/')[1] || imgUrl.replace(baseUrl + '/', '').replace(baseUrl, '');
       const relPath = afterStatic ? afterStatic.replace(/^\//, '') : null;
       if (relPath) {
-        const filePath = path.join(storage_local_path, relPath);
-        try {
-          const buf = await fs.promises.readFile(filePath);
-          const ext = path.extname(filePath).toLowerCase();
-          mimeType = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp' }[ext] || 'image/jpeg';
-          imageB64 = buf.toString('base64');
-        } catch (_) {}
+        const { resolveContainedStorageFile, safeDecodeStaticRel } = require('../utils/storagePathGuard');
+        const decodedRel = safeDecodeStaticRel(relPath);
+        const filePath = decodedRel
+          ? resolveContainedStorageFile(storage_local_path, decodedRel.replace(/\//g, path.sep), {
+              allowAbsolute: false,
+              requireFile: true,
+            })
+          : null;
+        if (filePath) {
+          try {
+            const buf = await fs.promises.readFile(filePath);
+            const ext = path.extname(filePath).toLowerCase();
+            mimeType = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp' }[ext] || 'image/jpeg';
+            imageB64 = buf.toString('base64');
+          } catch (_) {}
+        }
       }
     } else {
       try {
-        const imgRes = await fetch(imgUrl, { method: 'GET' });
+        const { fetchSafeRemoteUrl } = require('../utils/remoteUrlGuard');
+        const imgRes = await fetchSafeRemoteUrl(imgUrl, { method: 'GET' }, { maxRedirects: 5, timeoutMs: 30000 });
         if (imgRes.ok) {
           const buf = Buffer.from(await imgRes.arrayBuffer());
           const ct = imgRes.headers.get('content-type') || 'image/jpeg';
@@ -2214,9 +2224,18 @@ async function loadViduReferenceImageBuffer(rawImgUrl, publicImgUrl, storage_loc
     } else if (/localhost|127\.0\.0\.1/i.test(raw) && storage_local_path) {
       const afterStatic = raw.split('/static/')[1];
       if (afterStatic) {
-        const localFile = path.join(storage_local_path, afterStatic.replace(/^\//, ''));
         try {
-          buf = await fs.promises.readFile(localFile);
+          const { resolveContainedStorageFile, safeDecodeStaticRel } = require('../utils/storagePathGuard');
+          const decoded = safeDecodeStaticRel(afterStatic);
+          const localFile = decoded
+            ? resolveContainedStorageFile(storage_local_path, decoded.replace(/\//g, path.sep), {
+                allowAbsolute: false,
+                requireFile: true,
+              })
+            : null;
+          if (localFile) {
+            buf = await fs.promises.readFile(localFile);
+          }
         } catch (_) {}
       }
     }
@@ -2226,13 +2245,25 @@ async function loadViduReferenceImageBuffer(rawImgUrl, publicImgUrl, storage_loc
       const ac = new AbortController();
       const timer = setTimeout(() => ac.abort(), 25000);
       try {
-        const res = await fetch(fetchUrl, { signal: ac.signal });
+        const { fetchSafeRemoteUrl } = require('../utils/remoteUrlGuard');
+        const res = await fetchSafeRemoteUrl(fetchUrl, { signal: ac.signal }, { maxRedirects: 5, timeoutMs: 25000 });
         if (!res.ok) return null;
+        // 拒绝 SPA 回退页或非图片响应，避免把 HTML/JSON 当成图片缓冲
+        const ct = String(res.headers?.get?.('content-type') || '').toLowerCase();
+        if (ct && !ct.startsWith('image/') && !ct.includes('application/octet-stream')) {
+          log.warn('[Vidu] reference image rejected non-image content-type', { content_type: ct, video_gen_id });
+          return null;
+        }
         buf = Buffer.from(await res.arrayBuffer());
       } finally {
         clearTimeout(timer);
       }
       if (buf.length > 25 * 1024 * 1024) return null;
+      const head = buf.subarray(0, 64).toString('utf8').trimStart().toLowerCase();
+      if (head.startsWith('<!doctype') || head.startsWith('<html')) {
+        log.warn('[Vidu] reference image rejected HTML payload', { video_gen_id });
+        return null;
+      }
     }
     return buf;
   } catch (e) {
@@ -2612,16 +2643,15 @@ async function resolveVeo3ImageForApi(rawImgUrl, storage_local_path, log, video_
   }
   if (relAfterStatic && storage_local_path) {
     try {
-      let safeRel = relAfterStatic;
-      try {
-        safeRel = decodeURIComponent(relAfterStatic);
-      } catch (_) {
-        /* keep */
-      }
-      const localFile = path.join(storage_local_path, safeRel);
-      const resolved = path.resolve(localFile);
-      const baseResolved = path.resolve(storage_local_path);
-      if (resolved.startsWith(baseResolved)) {
+      const { resolveContainedStorageFile, safeDecodeStaticRel } = require('../utils/storagePathGuard');
+      const safeRel = safeDecodeStaticRel(relAfterStatic);
+      const localFile = safeRel
+        ? resolveContainedStorageFile(storage_local_path, safeRel.replace(/\//g, path.sep), {
+            allowAbsolute: false,
+            requireFile: true,
+          })
+        : null;
+      if (localFile) {
         let buf = null;
         try {
           buf = await fs.promises.readFile(localFile);
@@ -2644,7 +2674,8 @@ async function resolveVeo3ImageForApi(rawImgUrl, storage_local_path, log, video_
 
   if (/^https?:\/\//i.test(raw)) {
     try {
-      const dlRes = await fetch(raw);
+      const { fetchSafeRemoteUrl } = require('../utils/remoteUrlGuard');
+      const dlRes = await fetchSafeRemoteUrl(raw, { method: 'GET' }, { maxRedirects: 5, timeoutMs: 30000 });
       if (dlRes.ok) {
         const buf = Buffer.from(await dlRes.arrayBuffer());
         const ct = (dlRes.headers.get('content-type') || '').split(';')[0].trim() || 'image/jpeg';
@@ -3658,6 +3689,7 @@ async function callXaiVideoApi(config, log, opts) {
     files_base_url,
     storage_local_path,
     video_gen_id,
+    db,
   } = opts;
 
   const base = (config.base_url || 'https://api.x.ai').replace(/\/$/, '');
@@ -3766,14 +3798,14 @@ async function callXaiVideoApi(config, log, opts) {
       : undefined,
   });
 
-  const res = await fetch(url, {
+  const res = await googleProxyService.fetchWithGoogleProxy(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Authorization: 'Bearer ' + (config.api_key || ''),
     },
     body: JSON.stringify(body),
-  });
+  }, db);
   const raw = await res.text();
   log.info('[xAI视频] 响应', { video_gen_id, status: res.status, head: raw.slice(0, 500) });
 
@@ -4324,6 +4356,7 @@ async function callVideoApi(db, log, opts) {
       files_base_url: opts.files_base_url,
       storage_local_path: opts.storage_local_path,
       video_gen_id: opts.video_gen_id,
+      db,
     });
   }
 

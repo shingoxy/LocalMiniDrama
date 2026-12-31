@@ -121,6 +121,8 @@ function ensureAllColumns(database) {
     { name: 'title',          type: 'TEXT DEFAULT \'\'' },
     { name: 'script_content', type: 'TEXT' },
     { name: 'description',    type: 'TEXT' },
+    { name: 'source_title',   type: 'TEXT' }, // 小说导入时的原始章节标题
+    { name: 'source_content', type: 'TEXT' }, // 小说导入时的完整章节原文（用于全剧角色提取，不随剧本编辑丢失）
     { name: 'duration',       type: 'INTEGER DEFAULT 0' },
     { name: 'video_url',      type: 'TEXT' },
     { name: 'thumbnail',      type: 'TEXT' },
@@ -202,14 +204,31 @@ function ensureAllColumns(database) {
     { name: 'color_palette',     type: 'TEXT' },   // JSON: Hex 色值数组
     { name: 'four_view_image_url', type: 'TEXT' }, // 四视图参考图 URL
     { name: 'polished_prompt',   type: 'TEXT' },   // 文字AI润色后的完整图片生成提示词（可编辑，生图时直接使用）
+    { name: 'polished_prompt_sfw', type: 'TEXT' }, // 普通版角色参考图提示词（应用兼容字段 polished_prompt 的镜像）
+    { name: 'polished_prompt_nsfw', type: 'TEXT' }, // 成人向角色参考图提示词（仅成年角色，且需 nsfw_level=explicit）
+    { name: 'nsfw_image_url',    type: 'TEXT' },   // 成人向参考图 URL（与主图 image_url 分开保存）
+    { name: 'nsfw_local_path',   type: 'TEXT' },   // 成人向参考图本地相对路径
     { name: 'ref_image',         type: 'TEXT' },   // 用户上传的参考图（本地相对路径或 URL），独立于 AI 生成的主图
     { name: 'stages',            type: 'TEXT' },   // JSON: 多阶段造型 [{episode_range:[1,3], appearance:"..."}]
     { name: 'seedance2_asset', type: 'TEXT' },   // JSON: 即梦/Seedance2 素材库认证 hub_asset_id / asset_url 等
     { name: 'seedance2_voice_asset', type: 'TEXT' }, // JSON: Seedance 2.0 音色参考音频（仅 SD2 模型有效）
     { name: 'negative_prompt', type: 'TEXT' },
+    { name: 'nsfw_level', type: 'TEXT DEFAULT \'none\'' }, // 成人内容等级：none/suggestive/explicit（角色提取时按剧本判定）
+    { name: 'adult_profile', type: 'TEXT' },              // 成人角色文本档案（仅文本，不触发生图）
+    { name: 'aliases', type: 'TEXT' },                    // JSON 数组：别名、昵称、称呼（全剧角色关联复用）
+    { name: 'multi_seed', type: 'INTEGER' },              // 多Seed抽卡开关：NULL=主角默认开启，1=开启(5张)，0=关闭(单张)
     { name: 'created_at',        type: 'TEXT' },
     { name: 'updated_at',        type: 'TEXT' },
     { name: 'deleted_at',        type: 'TEXT' },
+  ]);
+
+  // --- episode_characters ---
+  // source: matched=按全剧文本姓名/别名自动匹配；manual=人工关联。重扫时保留 manual。
+  ensureColumns(database, 'episode_characters', [
+    { name: 'source', type: 'TEXT DEFAULT \'matched\'' },
+    { name: 'nsfw_level', type: 'TEXT' },       // 可选：本集成人状态覆盖（为空则沿用全剧档案）
+    { name: 'appearance_note', type: 'TEXT' },  // 可选：本集服装/造型阶段备注
+    { name: 'created_at', type: 'TEXT' },
   ]);
 
   // --- scenes ---

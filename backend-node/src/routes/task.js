@@ -28,6 +28,8 @@ function cancelTaskStatus(db, log) {
     try {
       const image = db.prepare("SELECT id FROM image_generations WHERE task_id = ? AND engine = 'comfyui' AND deleted_at IS NULL").get(req.params.task_id);
       if (image) await require('../services/localImageService').cancel(db, image.id);
+      const video = db.prepare("SELECT id FROM video_generations WHERE task_id = ? AND provider = 'local_tela' AND status = 'processing' AND deleted_at IS NULL").get(req.params.task_id);
+      if (video) await require('../services/hybridVideoService').cancel(db, video.id);
       const result = taskService.cancelTask(db, log, req.params.task_id, req.body?.reason);
       if (!result.ok && result.reason === 'not_found') {
         return response.notFound(res, '任务不存在');

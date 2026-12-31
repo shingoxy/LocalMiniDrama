@@ -52,6 +52,7 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useCanvasContext } from '@/composables/useCanvasContext'
+import { resolveEpisodeScriptText } from '@/utils/episodeScriptText'
 
 const props = defineProps({
   episode: { type: Object, required: true },
@@ -78,7 +79,7 @@ const busyLabel = computed(() => {
 
 function syncForm(ep) {
   form.title = ep?.title || `第${ep?.episode_number ?? ''}集`
-  form.scriptContent = ep?.script_content || ''
+  form.scriptContent = resolveEpisodeScriptText(ep)
 }
 
 watch(() => props.episode, (ep) => syncForm(ep), { immediate: true, deep: true })

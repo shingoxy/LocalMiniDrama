@@ -2,6 +2,14 @@ const path = require('path');
 const fs = require('fs');
 const { getFfmpegPath, getFfprobePath, hasLocalFfmpeg } = require('../utils/ffmpegPath');
 const storageLayout = require('./storageLayout');
+const {
+  resolveContainedStorageFile: resolveContainedStorageFileGuard,
+  safeDecodeStaticRel,
+} = require('../utils/storagePathGuard');
+const {
+  isDisallowedHostnameLiteral,
+  fetchSafeRemoteUrl,
+} = require('../utils/remoteUrlGuard');
 
 function list(db, query) {
   let sql = 'FROM video_merges WHERE deleted_at IS NULL';
@@ -80,49 +88,111 @@ function getStorageRoot() {
   return path.isAbsolute(p) ? p : path.join(process.cwd(), p);
 }
 
-/** 将 video_url 解析为本地文件路径，或下载到 temp 返回路径 */
+/** 校验目标文件严格位于 storageRoot 目录内，并防御符号链接与 .. 路径穿越 */
+function resolveContainedStorageFile(storageRoot, candidate, isAbsoluteCandidate = false) {
+  return resolveContainedStorageFileGuard(storageRoot, candidate, {
+    allowAbsolute: isAbsoluteCandidate,
+    requireFile: true,
+  });
+}
+
+/** 拦截本机回环、链路本地、内网地址及云元数据主机，降低远程视频下载 SSRF 风险 */
+function isDisallowedRemoteHost(hostname) {
+  return isDisallowedHostnameLiteral(hostname);
+}
+
+/** 将 video_url 解析为受限于 storageRoot 的本地文件路径，或校验后下载合法远程 HTTP(S) 视频 */
 async function resolveVideoToLocalPath(videoUrl, baseUrl, storageRoot, tempDir, index, log) {
   if (!videoUrl || typeof videoUrl !== 'string') return null;
   const u = videoUrl.trim();
-  // 1) URL 以 baseUrl 开头（如 http://localhost:5679/static）-> 对应 storageRoot 下相对路径
-  if (baseUrl && (u.startsWith(baseUrl) || u.startsWith(baseUrl.replace(/\/$/, '')))) {
-    const base = baseUrl.replace(/\/$/, '');
-    const rel = u.startsWith(base + '/') ? u.slice(base.length + 1) : u.slice(base.length).replace(/^\//, '');
-    if (rel && !rel.startsWith('http')) {
-      const localPath = path.join(storageRoot, rel.replace(/\//g, path.sep));
-      if (fs.existsSync(localPath)) {
-        log.info('Video merge: using local static file', { index, path: localPath });
-        return localPath;
-      }
-    }
-  }
-  // 2) 已是本地绝对路径且存在
-  if (path.isAbsolute(u) && fs.existsSync(u)) {
-    log.info('Video merge: using absolute path', { index, path: u });
-    return u;
-  }
-  // 3) 相对路径（相对 storageRoot）
-  if (!u.startsWith('http://') && !u.startsWith('https://')) {
-    const localPath = path.join(storageRoot, u.replace(/^\//, '').replace(/\//g, path.sep));
-    if (fs.existsSync(localPath)) {
-      log.info('Video merge: using relative path', { index, path: localPath });
+  const isHttp = /^https?:\/\//i.test(u);
+
+  // 1) URL 以 baseUrl 开头，或本机 /static/ URL -> 仅允许映射到 storageRoot 内文件
+  const cleanBase = baseUrl ? String(baseUrl).replace(/\/$/, '') : '';
+  if (cleanBase && (u === cleanBase || u.startsWith(cleanBase + '/'))) {
+    const rawRel = u.slice(cleanBase.length).replace(/^\//, '');
+    const rel = safeDecodeStaticRel(rawRel);
+    const localPath = rel ? resolveContainedStorageFile(storageRoot, rel.replace(/\//g, path.sep), false) : null;
+    if (localPath) {
+      log.info('Video merge: using local static file', { index, path: localPath });
       return localPath;
     }
-  }
-  // 4) 远程 URL：下载到 temp
-  const ext = u.includes('.mp4') ? '.mp4' : u.includes('.webm') ? '.webm' : '.mp4';
-  const destPath = path.join(tempDir, `dl_${Date.now()}_${index}${ext}`);
-  try {
-    const res = await fetch(u, { method: 'GET' });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const buf = Buffer.from(await res.arrayBuffer());
-    fs.writeFileSync(destPath, buf);
-    log.info('Video merge: downloaded to temp', { index, dest: destPath });
-    return destPath;
-  } catch (e) {
-    log.warn('Video merge: download failed', { index, url: u, error: e.message });
+    log.warn('Video merge: rejected or missing baseUrl local file', { index, url: u });
     return null;
   }
+  if (isHttp) {
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(u);
+    } catch (_) {
+      log.warn('Video merge: invalid remote URL', { index, url: u });
+      return null;
+    }
+    const hostNorm = parsedUrl.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (['127.0.0.1', 'localhost', '::1'].includes(hostNorm) && parsedUrl.pathname.startsWith('/static/')) {
+      const rel = safeDecodeStaticRel(parsedUrl.pathname.slice('/static/'.length));
+      const localPath = rel ? resolveContainedStorageFile(storageRoot, rel.replace(/\//g, path.sep), false) : null;
+      if (localPath) {
+        log.info('Video merge: using localhost static file', { index, path: localPath });
+        return localPath;
+      }
+      log.warn('Video merge: rejected or missing localhost static file', { index, url: u });
+      return null;
+    }
+    // 3) 远程 HTTP(S) URL：拒绝凭据与内网/回环主机，限制超时与最大体积
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') return null;
+    if (parsedUrl.username || parsedUrl.password || isDisallowedRemoteHost(parsedUrl.hostname)) {
+      log.warn('Video merge: rejected disallowed remote URL', { index, url: u });
+      return null;
+    }
+    const ext = parsedUrl.pathname.toLowerCase().endsWith('.webm') ? '.webm' : '.mp4';
+    const destPath = path.join(tempDir, `dl_${Date.now()}_${index}${ext}`);
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 60000);
+    try {
+      const res = await fetchSafeRemoteUrl(
+        parsedUrl.toString(),
+        { method: 'GET', signal: ac.signal },
+        { maxRedirects: 5, timeoutMs: 60000 }
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const ct = String(res.headers?.get?.('content-type') || '').toLowerCase();
+      if (ct && (ct.startsWith('text/html') || ct.includes('application/json'))) {
+        throw new Error(`Unexpected content-type: ${ct}`);
+      }
+      const maxBytes = 500 * 1024 * 1024;
+      const contentLen = Number(res.headers?.get?.('content-length') || 0);
+      if (contentLen > maxBytes) throw new Error('Remote video exceeds 500MB limit');
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length > maxBytes) throw new Error('Remote video exceeds 500MB limit');
+      fs.writeFileSync(destPath, buf);
+      log.info('Video merge: downloaded to temp', { index, dest: destPath });
+      return destPath;
+    } catch (e) {
+      log.warn('Video merge: download failed', { index, url: u, error: e.message });
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // 2) 非 HTTP(S) 本地路径：一律限制在 storageRoot 内，不存在或越界直接返回 null
+  let localPath = null;
+  if (u.startsWith('/static/')) {
+    const rel = safeDecodeStaticRel(u.slice('/static/'.length));
+    localPath = rel ? resolveContainedStorageFile(storageRoot, rel.replace(/\//g, path.sep), false) : null;
+  } else if (path.isAbsolute(u)) {
+    localPath = resolveContainedStorageFile(storageRoot, u, true);
+  } else {
+    const rel = safeDecodeStaticRel(u);
+    localPath = rel ? resolveContainedStorageFile(storageRoot, rel.replace(/\//g, path.sep), false) : null;
+  }
+  if (localPath) {
+    log.info('Video merge: using contained local file', { index, path: localPath });
+    return localPath;
+  }
+  log.warn('Video merge: rejected or missing local path', { index, path: u });
+  return null;
 }
 
 /**
@@ -363,6 +433,7 @@ module.exports = {
   getById,
   create,
   deleteById,
+  resolveVideoToLocalPath,
   processVideoMerge,
   resumeProcessingVideoMerges,
   buildConcatArgs,

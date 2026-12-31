@@ -6,7 +6,7 @@ import { dramaAPI } from '@/api/drama'
 import { generationAPI } from '@/api/generation'
 import { uploadAPI } from '@/api/upload'
 import { useGenerationTaskStore, GEN_RESOURCE } from '@/stores/generationTaskStore'
-import { buildExtractTaskMeta, isEpisodeExtractRunning } from '@/composables/useGenerationTaskSync'
+import { buildExtractTaskMeta, isEpisodeExtractRunning, isDramaExtractRunning } from '@/composables/useGenerationTaskSync'
 
 /**
  * 角色管理 Composable
@@ -21,7 +21,7 @@ import { buildExtractTaskMeta, isEpisodeExtractRunning } from '@/composables/use
  * @param {Function} deps.hasAssetImage - 判断资源是否有图片
  */
 export function useCharacters(deps) {
-  const { store, dramaId, currentEpisodeId, getSelectedStyle, loadDrama, pollTask, pollUntilResourceHasImage, hasAssetImage } = deps
+  const { store, dramaId, currentEpisodeId, getSelectedStyle, getSkipAiOnImageGen = () => false, loadDrama, pollTask, pollUntilResourceHasImage, hasAssetImage } = deps
   const genStore = useGenerationTaskStore()
 
   function buildCharImageMeta(char) {
@@ -54,6 +54,7 @@ export function useCharacters(deps) {
   const editCharacterForm = ref(null)
   const editCharacterSaving = ref(false)
   const editCharacterPromptGenerating = ref(false)
+  const editCharacterNsfwPromptGenerating = ref(false)
   const extractingCharAppearance = ref(false)
   const extractingAnchors = ref(false)
   const addCharRefImage = ref(null)   // { dataUrl, filename }
@@ -61,11 +62,31 @@ export function useCharacters(deps) {
   let editCharacterPollTimer = null
 
   // ── 角色生成状态 ──────────────────────────────────────
-  /** 仅当前集「提取角色」进行中时为 true（按集隔离，切集不误显示 loading） */
+  /** 全剧角色提取任务（切集不丢失 loading） */
+  const charactersWholeGenerating = computed(() =>
+    isDramaExtractRunning(genStore, dramaId.value, GEN_RESOURCE.EXTRACT_CHARACTERS)
+  )
+  /** 兼容旧单集提取任务的 loading 展示 */
   const charactersGenerating = computed(() =>
-    isEpisodeExtractRunning(genStore, dramaId.value, currentEpisodeId.value, GEN_RESOURCE.EXTRACT_CHARACTERS)
+    charactersWholeGenerating.value
+    || isEpisodeExtractRunning(genStore, dramaId.value, currentEpisodeId.value, GEN_RESOURCE.EXTRACT_CHARACTERS)
   )
   const generatingCharIds = reactive(new Set())
+  const generatingCharNsfwIds = reactive(new Set())
+  const MULTI_SEED_COUNT = 5
+  const multiSeedSavingIds = reactive(new Set())
+  const charDrawProgress = reactive({})
+  const charDrawStopping = reactive(new Set())
+  const charNsfwDrawProgress = reactive({})
+  const charNsfwDrawStopping = reactive(new Set())
+  const batchCharPromptRunning = ref(false)
+  const batchCharPromptStopping = ref(false)
+  const batchCharPromptProgress = ref({ current: 0, total: 0, failed: 0 })
+  const batchCharImageRunning = ref(false)
+  const batchCharImageStopping = ref(false)
+  const batchCharImageProgress = ref({ current: 0, total: 0, failed: 0, label: '' })
+  // 每张 NSFW 角色图独立记录是否已解除毛玻璃遮罩（默认全部隐藏）
+  const revealedNsfwIds = reactive(new Set())
   const sd2CertifyingId = ref(null)
   const showCharSd2Cert = ref(false)
   const charSd2CertPayload = ref(null)
@@ -101,46 +122,205 @@ export function useCharacters(deps) {
   // ── 常量 ──────────────────────────────────────────────
   const CHAR_ROLE_LABEL = { main: '主角', supporting: '配角', minor: '次要角色' }
   function charRoleLabel(role) { return CHAR_ROLE_LABEL[role] || role || '' }
+  const NSFW_LEVEL_LABEL = { none: '普通', suggestive: '暗示', explicit: '露骨' }
+  function charNsfwLabel(level) { return NSFW_LEVEL_LABEL[level] || NSFW_LEVEL_LABEL.none }
 
   // ── 核心函数 ──────────────────────────────────────────
   async function onGenerateCharacters() {
     if (!store.dramaId) return
-    const epId = currentEpisodeId.value
-    if (!epId) {
-      ElMessage.warning('请先选择集次')
-      return
+    let overwriteExisting = false
+    const existingCount = (store.drama?.characters || []).length
+    if (existingCount > 0) {
+      try {
+        await ElMessageBox.confirm(
+          `当前已有 ${existingCount} 个角色。重新提取时，请选择保留已有设定（仅新增与补空）或覆盖更新已有角色字段。`,
+          '重新提取全剧角色',
+          {
+            type: 'warning',
+            distinguishCancelAndClose: true,
+            confirmButtonText: '保留已有设定（仅新增与补空）',
+            cancelButtonText: '覆盖更新已有角色字段',
+          }
+        )
+        overwriteExisting = false
+      } catch (action) {
+        if (action === 'cancel') overwriteExisting = true
+        else return false
+      }
     }
-    const meta = buildExtractTaskMeta(store, dramaId.value, epId, GEN_RESOURCE.EXTRACT_CHARACTERS, '提取角色')
+    // 全剧角色库：读取整部小说/所有分集原文，一次提取、跨段合并去重并回链到各集，不再只看当前一集
+    const meta = buildExtractTaskMeta(store, dramaId.value, null, GEN_RESOURCE.EXTRACT_CHARACTERS, '提取角色')
     genStore.markRunning(meta)
+    let taskStateHandled = false
+    let failed = false
     try {
-      const outline =
-        (store.scriptContent || '').toString().trim() || undefined
       const res = await generationAPI.generateCharacters(store.dramaId, {
-        episode_id: epId,
-        outline: outline || undefined
+        scope: 'drama',
+        overwrite_existing: overwriteExisting,
       })
       const taskId = res?.task_id
       if (taskId) {
-        await pollTask(taskId, () => loadDrama(), meta)
+        // 全剧提取按分片串行/并发调用模型，耗时可能超过默认 15 分钟轮询窗口，延长到 2 小时。
+        const pollRes = await pollTask(taskId, () => loadDrama(), meta, { maxAttempts: 3600 })
+        taskStateHandled = true
+        if (pollRes?.status === 'failed' || pollRes?.status === 'cancelled') {
+          failed = true
+          return false
+        }
+        if (pollRes?.status === 'timeout') {
+          failed = true
+          ElMessage.warning('全剧角色提取仍在处理中，请稍后刷新页面查看结果')
+          return false
+        }
         ElMessage.success('角色生成完成')
+        return true
       } else {
         await loadDrama()
+        return true
       }
     } catch (e) {
       ElMessage.error(e.message || '生成失败')
+      failed = true
+      return false
     } finally {
-      genStore.markDone(meta)
+      if (!taskStateHandled) {
+        if (failed) genStore.markFailed(meta, '角色提取失败')
+        else genStore.markDone(meta)
+      }
     }
+  }
+
+  function formatAliasesText(aliases) {
+    if (Array.isArray(aliases)) return aliases.map((a) => String(a || '').trim()).filter(Boolean).join('、')
+    if (typeof aliases === 'string') {
+      const trimmed = aliases.trim()
+      if (!trimmed) return ''
+      if (trimmed.startsWith('[')) {
+        try {
+          const parsed = JSON.parse(trimmed)
+          if (Array.isArray(parsed)) return parsed.map((a) => String(a || '').trim()).filter(Boolean).join('、')
+        } catch (_) {}
+      }
+      return trimmed
+    }
+    return ''
+  }
+
+  function parseAliasesText(text) {
+    return String(text || '')
+      .split(/[,，、;；|/\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+  }
+
+  function isNsfwEligible(char) {
+    const lv = String(char?.nsfw_level || '').trim().toLowerCase()
+    return lv === 'suggestive' || lv === 'explicit'
+  }
+  function hasNsfwImage(char) {
+    return !!(char?.nsfw_image_url || char?.nsfw_local_path)
+  }
+  function resolveLocalOrRemoteUrl(localPath, remoteUrl) {
+    const lp = localPath && String(localPath).trim()
+    if (lp) return '/static/' + lp.replace(/^\//, '')
+    const u = remoteUrl && String(remoteUrl).trim()
+    return u || ''
+  }
+  function nsfwPreviewUrl(char) {
+    if (!char) return ''
+    return resolveLocalOrRemoteUrl(char.nsfw_local_path, char.nsfw_image_url)
+      || resolveLocalOrRemoteUrl(char.nsfw_image_candidate?.local_path, char.nsfw_image_candidate?.image_url)
+  }
+  function isNsfwRevealed(key) {
+    return revealedNsfwIds.has(String(key))
+  }
+  function toggleNsfwReveal(key) {
+    const k = String(key)
+    if (revealedNsfwIds.has(k)) revealedNsfwIds.delete(k)
+    else revealedNsfwIds.add(k)
+  }
+
+  /** 主角默认开启 5 张不同 Seed 抽卡，其他角色按 multi_seed 持久化开关决定 */
+  function isMultiSeedEnabled(char) {
+    if (char && char.multi_seed !== null && char.multi_seed !== undefined) {
+      return Boolean(Number(char.multi_seed))
+    }
+    return String(char?.role || '').toLowerCase() === 'main'
+  }
+
+  /** 生成 count 个互不相同的正整数随机 Seed */
+  function generateDistinctSeeds(count) {
+    const target = Math.max(1, Number(count) || 1)
+    const out = []
+    const seen = new Set()
+    const max = 2147483647
+    while (out.length < target) {
+      let n = 0
+      if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+        const buf = new Uint32Array(1)
+        crypto.getRandomValues(buf)
+        n = (buf[0] % max) + 1
+      } else {
+        n = Math.floor(Math.random() * max) + 1
+      }
+      if (!seen.has(n)) {
+        seen.add(n)
+        out.push(n)
+      }
+    }
+    return out
+  }
+
+  function applyLocalMultiSeedValue(charId, value) {
+    for (const list of [store.drama?.characters, store.currentEpisode?.characters]) {
+      if (!Array.isArray(list)) continue
+      const hit = list.find((c) => Number(c.id) === Number(charId))
+      if (hit) hit.multi_seed = value
+    }
+    if (editCharacterForm.value && Number(editCharacterForm.value.id) === Number(charId)) {
+      editCharacterForm.value.multi_seed = value
+    }
+  }
+
+  async function onToggleCharMultiSeed(char, checked) {
+    if (!char?.id || multiSeedSavingIds.has(char.id)) return
+    const prev = char.multi_seed == null ? null : Number(char.multi_seed)
+    const next = checked ? 1 : 0
+    applyLocalMultiSeedValue(char.id, next)
+    multiSeedSavingIds.add(char.id)
+    try {
+      await characterAPI.update(char.id, { multi_seed: next })
+    } catch (e) {
+      applyLocalMultiSeedValue(char.id, prev)
+      ElMessage.error(e.message || '保存多Seed抽卡设置失败')
+    } finally {
+      multiSeedSavingIds.delete(char.id)
+    }
+  }
+
+  function stopCharDraw(charId, kind = 'sfw') {
+    if (kind === 'nsfw') charNsfwDrawStopping.add(charId)
+    else charDrawStopping.add(charId)
   }
 
   function openAddCharacter() {
     editCharacterForm.value = {
       name: '',
+      aliasesText: '',
       role: '',
+      multi_seed: null,
       appearance: '',
       personality: '',
       description: '',
-      polished_prompt: ''
+      polished_prompt: '',
+      polished_prompt_nsfw: '',
+      image_candidates: [],
+      nsfw_image_url: '',
+      nsfw_local_path: '',
+      nsfw_image_candidate: null,
+      nsfw_image_candidates: [],
+      nsfw_level: 'none',
+      adult_profile: ''
     }
     showEditCharacter.value = true
   }
@@ -157,17 +337,27 @@ export function useCharacters(deps) {
     editCharacterForm.value = {
       id: char.id,
       name: char.name || '',
+      aliasesText: formatAliasesText(char.aliases),
       role: char.role || '',
+      multi_seed: char.multi_seed == null ? null : Number(char.multi_seed),
       appearance: char.appearance || '',
       personality: char.personality || '',
       description: char.description || '',
       polished_prompt: char.polished_prompt || '',
+      polished_prompt_nsfw: char.polished_prompt_nsfw || '',
       image_url: char.image_url || '',
       local_path: char.local_path || '',
       image_candidate: char.image_candidate || null,
+      image_candidates: char.image_candidates || [],
+      nsfw_image_url: char.nsfw_image_url || '',
+      nsfw_local_path: char.nsfw_local_path || '',
+      nsfw_image_candidate: char.nsfw_image_candidate || null,
+      nsfw_image_candidates: char.nsfw_image_candidates || [],
       ref_image: char.ref_image || '',
       identity_anchors: char.identity_anchors || '',
       stages: char.stages ? (typeof char.stages === 'string' ? char.stages : JSON.stringify(char.stages, null, 2)) : '',
+      nsfw_level: char.nsfw_level || 'none',
+      adult_profile: char.adult_profile || '',
     }
     showEditCharacter.value = true
     if (!char.polished_prompt && char.id && (char.appearance || char.description)) {
@@ -217,12 +407,17 @@ export function useCharacters(deps) {
       if (form.id) {
         await characterAPI.update(form.id, {
           name: form.name.trim(),
+          aliases: parseAliasesText(form.aliasesText),
           role: form.role || undefined,
+          ...(form.multi_seed !== undefined ? { multi_seed: form.multi_seed } : {}),
           appearance: form.appearance || undefined,
           personality: form.personality || undefined,
           description: form.description || undefined,
           polished_prompt: form.polished_prompt || undefined,
-          stages: form.stages ? form.stages.trim() || undefined : undefined
+          polished_prompt_nsfw: (form.nsfw_level || 'none') === 'none' ? '' : (form.polished_prompt_nsfw || ''),
+          stages: form.stages ? form.stages.trim() || undefined : undefined,
+          nsfw_level: form.nsfw_level || 'none',
+          adult_profile: (form.nsfw_level || 'none') === 'none' ? '' : (form.adult_profile || '')
         })
         await saveCharRefImageIfAny(form.id)
         ElMessage.success('角色已保存')
@@ -240,10 +435,13 @@ export function useCharacters(deps) {
         await dramaAPI.saveCharacters(store.dramaId, {
           characters: [...existing, {
             name: form.name.trim(),
+            aliases: parseAliasesText(form.aliasesText),
             role: form.role || undefined,
             appearance: form.appearance || undefined,
             personality: form.personality || undefined,
-            description: form.description || undefined
+            description: form.description || undefined,
+            nsfw_level: form.nsfw_level || 'none',
+            adult_profile: (form.nsfw_level || 'none') === 'none' ? '' : (form.adult_profile || '')
           }],
           episode_id: currentEpisodeId.value ?? undefined
         })
@@ -263,14 +461,19 @@ export function useCharacters(deps) {
     }
   }
 
-  async function doGenerateCharacterPrompt() {
+  async function doGenerateCharacterPrompt(variant = 'sfw') {
     const form = editCharacterForm.value
     if (!form?.id) return
     editCharacterPromptGenerating.value = true
     try {
-      const res = await characterAPI.generatePrompt(form.id)
+      const res = await characterAPI.generatePrompt(form.id, undefined, getSelectedStyle(), { variant })
       if (res?.polished_prompt) {
         form.polished_prompt = res.polished_prompt
+      }
+      if (res?.polished_prompt_nsfw) {
+        form.polished_prompt_nsfw = res.polished_prompt_nsfw
+      }
+      if (res?.polished_prompt || res?.polished_prompt_nsfw) {
         ElMessage.success('提示词已生成')
         await loadDrama()
       }
@@ -278,6 +481,25 @@ export function useCharacters(deps) {
       ElMessage.error(e.message || '生成提示词失败')
     } finally {
       editCharacterPromptGenerating.value = false
+    }
+  }
+
+  async function doGenerateCharacterNsfwPrompt() {
+    const form = editCharacterForm.value
+    if (!form?.id) return
+    editCharacterNsfwPromptGenerating.value = true
+    try {
+      const res = await characterAPI.generatePrompt(form.id, undefined, getSelectedStyle(), { variant: 'nsfw' })
+      if (res?.polished_prompt) form.polished_prompt = res.polished_prompt
+      if (res?.polished_prompt_nsfw) {
+        form.polished_prompt_nsfw = res.polished_prompt_nsfw
+        ElMessage.success('NSFW 提示词已生成')
+        await loadDrama()
+      }
+    } catch (e) {
+      ElMessage.error(e.message || '生成 NSFW 提示词失败')
+    } finally {
+      editCharacterNsfwPromptGenerating.value = false
     }
   }
 
@@ -314,6 +536,7 @@ export function useCharacters(deps) {
     showEditCharacter.value = false
     stopCharacterPromptPoll()
     editCharacterPromptGenerating.value = false
+    editCharacterNsfwPromptGenerating.value = false
     addCharRefImage.value = null
   }
 
@@ -333,38 +556,295 @@ export function useCharacters(deps) {
     }
   }
 
-  async function onGenerateCharacterImage(char) {
+  async function onBatchGenerateCharacterPrompts({ forceAll = false, silent = false } = {}) {
+    if (batchCharPromptRunning.value) return { ok: false, skipped: true }
+    // 统一面向全剧全部角色，无需逐集切换生成提示词
+    const list = (store.drama?.characters?.length ? store.drama.characters : store.currentEpisode?.characters) ?? []
+    if (!list.length) {
+      if (!silent) ElMessage.info('暂无角色')
+      return { ok: true, total: 0, failed: 0 }
+    }
+    const needsSfw = (c) => forceAll || !String(c.polished_prompt || '').trim()
+    const needsNsfw = (c) => isNsfwEligible(c) && (forceAll || !String(c.polished_prompt_nsfw || '').trim())
+    let todo = list.filter((c) => needsSfw(c) || needsNsfw(c))
+    if (!todo.length && !silent) {
+      try {
+        await ElMessageBox.confirm(
+          `全剧 ${list.length} 个角色的 SFW / NSFW 提示词均已就绪，是否全部重新生成？`,
+          '批量生成角色提示词',
+          { confirmButtonText: '重新生成', cancelButtonText: '取消', type: 'info' }
+        )
+        forceAll = true
+        todo = [...list]
+      } catch {
+        return { ok: true, cancelled: true, total: 0, failed: 0 }
+      }
+    }
+    if (!todo.length) return { ok: true, total: 0, failed: 0 }
+
+    batchCharPromptRunning.value = true
+    batchCharPromptStopping.value = false
+    batchCharPromptProgress.value = { current: 0, total: todo.length, failed: 0 }
+    let failed = 0
+    let current = 0
+    try {
+      for (const c of todo) {
+        if (batchCharPromptStopping.value) break
+        // 严格顺序：缺 SFW 时先 SFW 再按需接 NSFW（both）；仅缺 NSFW 时单独生成 nsfw
+        const variant = needsSfw(c) ? (isNsfwEligible(c) ? 'both' : 'sfw') : 'nsfw'
+        try {
+          await characterAPI.generatePrompt(c.id, undefined, getSelectedStyle(), { variant })
+        } catch (e) {
+          failed++
+          if (!silent) ElMessage.error(`角色「${c.name || c.id}」提示词失败：${e.message || e}`)
+        }
+        current++
+        batchCharPromptProgress.value = { current, total: todo.length, failed }
+      }
+      await loadDrama()
+      if (!silent) {
+        if (batchCharPromptStopping.value) ElMessage.info('批量生成角色提示词已停止')
+        else if (failed === 0) ElMessage.success(`角色提示词已生成（共 ${current} 个）`)
+        else ElMessage.warning(`角色提示词完成 ${current - failed}/${todo.length} 个，失败 ${failed} 个`)
+      }
+      return { ok: failed === 0, total: todo.length, current, failed, stopped: batchCharPromptStopping.value }
+    } finally {
+      batchCharPromptRunning.value = false
+      batchCharPromptStopping.value = false
+    }
+  }
+
+  async function onGenerateCharacterNsfwImage(char, { skipConfirm = false, silent = false, seed = undefined, drawCount = undefined } = {}) {
+    if (!isNsfwEligible(char)) {
+      if (!silent) ElMessage.info('该角色 NSFW 等级为 none，无需生成 NSFW 角色图')
+      return { ok: false, skipped: true }
+    }
+    if (!hasAssetImage(char) && !skipConfirm) {
+      try {
+        await ElMessageBox.confirm(
+          '该角色尚未生成 SFW 主图，建议先生成 SFW 主图以锁定同一张脸。是否仍直接生成 NSFW 角色图？',
+          '建议先生成 SFW 主图',
+          { confirmButtonText: '继续直接生成', cancelButtonText: '取消', type: 'warning' }
+        )
+      } catch {
+        return { ok: false, cancelled: true }
+      }
+    }
+    const total = drawCount != null ? Math.max(1, Number(drawCount)) : (isMultiSeedEnabled(char) ? MULTI_SEED_COUNT : 1)
+    const seeds = seed != null ? [seed] : generateDistinctSeeds(total)
+    const meta = {
+      ...buildCharImageMeta(char),
+      resourceId: `${char.id}:nsfw`,
+      label: `${store.drama?.title || ''} 角色NSFW图: ${char.name || char.id}`,
+    }
+    generatingCharNsfwIds.add(char.id)
+    charNsfwDrawStopping.delete(char.id)
+    genStore.markRunning(meta)
+    let done = 0
+    let failed = 0
+    let lastError = ''
+    let lastResultUsage = null
+    try {
+      for (let i = 0; i < total; i++) {
+        if (charNsfwDrawStopping.has(char.id)) break
+        charNsfwDrawProgress[char.id] = { current: i + 1, total }
+        try {
+          const imageOpts = {
+            ...(getSkipAiOnImageGen() ? { skip_ai_polish: true } : {}),
+            variant: 'nsfw',
+            target: 'nsfw',
+            seed: seeds[i],
+          }
+          const res = await characterAPI.generateImage(char.id, undefined, getSelectedStyle(), imageOpts)
+          const taskId = res?.image_generation?.task_id ?? res?.task_id
+          if (taskId) {
+            const pollRes = await pollTask(taskId, undefined, meta)
+            if (pollRes?.status === 'failed') {
+              failed++
+              lastError = pollRes.error || '生成失败'
+              if (!silent && total === 1) ElMessage.error(`NSFW 角色图失败：${lastError}`)
+            } else if (pollRes?.status === 'completed') {
+              lastResultUsage = pollRes.result?.result_usage || null
+              await loadDrama()
+            } else {
+              failed++
+            }
+          } else {
+            await loadDrama()
+          }
+        } catch (e) {
+          failed++
+          lastError = e.message || '提交 NSFW 角色图失败'
+          if (!silent && total === 1) ElMessage.error(lastError)
+        }
+        done++
+      }
+      if (!silent) {
+        if (total > 1) {
+          const okCount = done - failed
+          if (charNsfwDrawStopping.has(char.id)) ElMessage.info(`NSFW 多Seed抽卡已停止（已完成 ${okCount}/${total} 张，默认毛玻璃隐藏）`)
+          else if (failed === 0) ElMessage.success(`已生成 ${okCount}/${total} 张 NSFW 候选图（默认毛玻璃隐藏），请在卡池中对比选用`)
+          else ElMessage.warning(`NSFW 候选完成 ${okCount}/${total} 张，失败 ${failed} 张`)
+        } else if (failed === 0) {
+          ElMessage.success(lastResultUsage === 'candidate' ? 'NSFW 候选已生成（默认毛玻璃隐藏）' : 'NSFW 角色图已生成（默认毛玻璃隐藏）')
+        }
+      }
+      return { ok: failed === 0 && done > 0, done, total, failed, error: lastError }
+    } finally {
+      generatingCharNsfwIds.delete(char.id)
+      delete charNsfwDrawProgress[char.id]
+      charNsfwDrawStopping.delete(char.id)
+      genStore.markDone(meta)
+    }
+  }
+
+  async function onBatchGenerateAllCharacterImages({ forceAll = false, silent = false } = {}) {
+    if (batchCharImageRunning.value) return { ok: false, skipped: true }
+    // 统一面向全剧全部角色，串行先生成 SFW 主图再锁脸生成绑定 NSFW 图；开启多Seed抽卡的角色自动展开为 5 个不同 Seed
+    const list = (store.drama?.characters?.length ? store.drama.characters : store.currentEpisode?.characters) ?? []
+    if (!list.length) {
+      if (!silent) ElMessage.info('暂无角色')
+      return { ok: true, total: 0, current: 0, failed: 0 }
+    }
+    const buildQueue = (force) => {
+      const q = []
+      for (const c of list) {
+        const count = isMultiSeedEnabled(c) ? MULTI_SEED_COUNT : 1
+        if (force || !hasAssetImage(c)) {
+          const seeds = generateDistinctSeeds(count)
+          for (let i = 0; i < count; i++) {
+            q.push({ char: c, kind: 'sfw', seed: seeds[i], drawIndex: i + 1, drawTotal: count })
+          }
+        }
+        if (isNsfwEligible(c) && (force || !hasNsfwImage(c))) {
+          const nsfwSeeds = generateDistinctSeeds(count)
+          for (let i = 0; i < count; i++) {
+            q.push({ char: c, kind: 'nsfw', seed: nsfwSeeds[i], drawIndex: i + 1, drawTotal: count })
+          }
+        }
+      }
+      return q
+    }
+    let queue = buildQueue(forceAll)
+    if (!queue.length) {
+      if (silent) return { ok: true, total: 0, current: 0, failed: 0 }
+      try {
+        await ElMessageBox.confirm(
+          `全剧 ${list.length} 个角色的 SFW / 绑定 NSFW 图片均已存在，是否全部重新生成？`,
+          '一键生成全部角色图',
+          { confirmButtonText: '全部重新生成', cancelButtonText: '取消', type: 'info' }
+        )
+        queue = buildQueue(true)
+      } catch {
+        return { ok: true, cancelled: true, total: 0, current: 0, failed: 0 }
+      }
+    }
+    if (!queue.length) return { ok: true, total: 0, current: 0, failed: 0 }
+
+    batchCharImageRunning.value = true
+    batchCharImageStopping.value = false
+    batchCharImageProgress.value = { current: 0, total: queue.length, failed: 0, label: '' }
+    let failed = 0
+    let current = 0
+    try {
+      for (const job of queue) {
+        if (batchCharImageStopping.value) break
+        const tag = job.kind === 'nsfw' ? 'NSFW' : 'SFW'
+        const suffix = job.drawTotal > 1 ? `${tag} ${job.drawIndex}/${job.drawTotal}` : tag
+        const label = `${job.char.name || job.char.id} (${suffix})`
+        batchCharImageProgress.value = { current, total: queue.length, failed, label }
+        if (job.kind === 'sfw') {
+          const res = await onGenerateCharacterImage(job.char, { silent: true, seed: job.seed, drawCount: 1 })
+          if (!res?.ok) failed++
+        } else {
+          // 串行执行：该角色的首张 SFW 主图落库后，后端会自动用它锁脸生成 NSFW 图
+          const res = await onGenerateCharacterNsfwImage(job.char, { skipConfirm: true, silent: true, seed: job.seed, drawCount: 1 })
+          if (!res?.ok) failed++
+        }
+        current++
+        batchCharImageProgress.value = { current, total: queue.length, failed, label }
+      }
+      await loadDrama()
+      if (!silent) {
+        if (batchCharImageStopping.value) ElMessage.info('一键生成全部角色图已停止')
+        else if (failed === 0) ElMessage.success(`全部角色图生成完成（共 ${current} 张）`)
+        else ElMessage.warning(`角色图完成 ${current - failed}/${queue.length} 张，失败 ${failed} 张`)
+      }
+      return { ok: failed === 0, total: queue.length, current, failed, stopped: batchCharImageStopping.value }
+    } finally {
+      batchCharImageRunning.value = false
+      batchCharImageStopping.value = false
+    }
+  }
+
+  async function onGenerateCharacterImage(char, { silent = false, seed = undefined, drawCount = undefined } = {}) {
     char.errorMsg = ''
     char.error_msg = ''
+    const total = drawCount != null ? Math.max(1, Number(drawCount)) : (isMultiSeedEnabled(char) ? MULTI_SEED_COUNT : 1)
+    const seeds = seed != null ? [seed] : generateDistinctSeeds(total)
     const meta = buildCharImageMeta(char)
     generatingCharIds.add(char.id)
+    charDrawStopping.delete(char.id)
     genStore.markRunning(meta)
+    let done = 0
+    let failed = 0
+    let lastError = ''
+    let lastResultUsage = null
     try {
-      const res = await characterAPI.generateImage(char.id, undefined, getSelectedStyle())
-      const taskId = res?.image_generation?.task_id ?? res?.task_id
-      if (taskId) {
-        const pollRes = await pollTask(taskId, undefined, meta)
-        if (pollRes?.status === 'failed') {
-          char.errorMsg = pollRes.error || '生成失败'
-        } else if (pollRes?.status === 'completed') {
-          await loadDrama()
-          ElMessage.success(pollRes.result?.result_usage === 'candidate' ? '角色候选已生成，请预览后选用' : '角色图片已生成')
+      for (let i = 0; i < total; i++) {
+        if (charDrawStopping.has(char.id)) break
+        charDrawProgress[char.id] = { current: i + 1, total }
+        try {
+          const imageOpts = {
+            ...(getSkipAiOnImageGen() ? { skip_ai_polish: true } : {}),
+            seed: seeds[i],
+          }
+          const res = await characterAPI.generateImage(char.id, undefined, getSelectedStyle(), imageOpts)
+          const taskId = res?.image_generation?.task_id ?? res?.task_id
+          if (taskId) {
+            const pollRes = await pollTask(taskId, undefined, meta)
+            if (pollRes?.status === 'failed') {
+              failed++
+              lastError = pollRes.error || '生成失败'
+              char.errorMsg = lastError
+            } else if (pollRes?.status === 'completed') {
+              lastResultUsage = pollRes.result?.result_usage || null
+              await loadDrama()
+            } else {
+              failed++
+            }
+          } else {
+            await loadDrama()
+            await pollUntilResourceHasImage(() => {
+              const list = store.drama?.characters ?? store.currentEpisode?.characters ?? []
+              const c = list.find((x) => Number(x.id) === Number(char.id))
+              return !!(c && (c.image_url || c.local_path))
+            })
+          }
+        } catch (e) {
+          console.error(e)
+          failed++
+          lastError = e.message || '生成失败'
+          char.errorMsg = lastError
+          if (!silent && total === 1) ElMessage.error(lastError)
         }
-      } else {
-        await loadDrama()
-        await pollUntilResourceHasImage(() => {
-          const list = store.drama?.characters ?? store.currentEpisode?.characters ?? []
-          const c = list.find((x) => Number(x.id) === Number(char.id))
-          return !!(c && (c.image_url || c.local_path))
-        })
-        ElMessage.success('角色图片已生成')
+        done++
       }
-    } catch (e) {
-      console.error(e)
-      char.errorMsg = e.message || '生成失败'
-      ElMessage.error(e.message || '提交失败')
+      if (!silent) {
+        if (total > 1) {
+          const okCount = done - failed
+          if (charDrawStopping.has(char.id)) ElMessage.info(`多Seed抽卡已停止（已完成 ${okCount}/${total} 张）`)
+          else if (failed === 0) ElMessage.success(`已生成 ${okCount}/${total} 张不同 Seed 候选图，请在卡片下方对比选用`)
+          else ElMessage.warning(`角色候选完成 ${okCount}/${total} 张，失败 ${failed} 张`)
+        } else if (failed === 0) {
+          ElMessage.success(lastResultUsage === 'candidate' ? '角色候选已生成，请预览后选用' : '角色图片已生成')
+        }
+      }
+      return { ok: failed === 0 && done > 0, done, total, failed, error: lastError }
     } finally {
       generatingCharIds.delete(char.id)
+      delete charDrawProgress[char.id]
+      charDrawStopping.delete(char.id)
       genStore.markDone(meta)
     }
   }
@@ -798,6 +1278,7 @@ export function useCharacters(deps) {
     addCharRefFileInput,
     // 生成状态
     charactersGenerating,
+    charactersWholeGenerating,
     generatingCharIds,
     sd2CertifyingId,
     showCharSd2Cert,
@@ -834,6 +1315,7 @@ export function useCharacters(deps) {
     addingCharFromLibraryId,
     // 函数
     charRoleLabel,
+    charNsfwLabel,
     onGenerateCharacters,
     openAddCharacter,
     stopCharacterPromptPoll,
@@ -841,12 +1323,36 @@ export function useCharacters(deps) {
     saveCharRefImageIfAny,
     submitEditCharacter,
     doGenerateCharacterPrompt,
+    doGenerateCharacterNsfwPrompt,
+    editCharacterNsfwPromptGenerating,
     doExtractCharFromImage,
     extractIdentityAnchors,
     clearCharRefImage,
     onCloseCharDialog,
     onDeleteCharacter,
     onGenerateCharacterImage,
+    onGenerateCharacterNsfwImage,
+    generatingCharNsfwIds,
+    batchCharPromptRunning,
+    batchCharPromptStopping,
+    batchCharPromptProgress,
+    onBatchGenerateCharacterPrompts,
+    batchCharImageRunning,
+    batchCharImageStopping,
+    batchCharImageProgress,
+    onBatchGenerateAllCharacterImages,
+    MULTI_SEED_COUNT,
+    isMultiSeedEnabled,
+    onToggleCharMultiSeed,
+    multiSeedSavingIds,
+    charDrawProgress,
+    charNsfwDrawProgress,
+    stopCharDraw,
+    isNsfwEligible,
+    hasNsfwImage,
+    nsfwPreviewUrl,
+    isNsfwRevealed,
+    toggleNsfwReveal,
     onSd2CertifyCharacter,
     onSd2CertifyRefresh,
     sd2ActionLabel,

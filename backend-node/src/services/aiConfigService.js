@@ -12,6 +12,33 @@ function normalizeApiKeyForService(serviceType, apiKey) {
   return apiKey;
 }
 const { applyDeepSeekConnectivityOptions } = require('./deepseekConfig');
+
+/** 注册配置中的 api_key 与 settings 内嵌密钥到全局日志脱敏集合 */
+function registerConfigSecrets(record) {
+  if (!record || typeof record !== 'object') return;
+  if (record.api_key) registerSecret(record.api_key);
+  if (!record.settings) return;
+  try {
+    const parsed = typeof record.settings === 'string' ? JSON.parse(record.settings) : record.settings;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    for (const key of ['kling_access_key', 'kling_secret_key', 'access_key_id', 'secret_access_key']) {
+      if (parsed[key] && String(parsed[key]).trim()) registerSecret(String(parsed[key]).trim());
+    }
+  } catch (_) {}
+}
+
+/** 对目标 base_url 执行端点安全检查（代理目标跳过本地 DNS 校验以防污染误判） */
+async function assertSafeAiEndpoint(base, db) {
+  const { assertSafeEndpointUrl } = require('../utils/remoteUrlGuard');
+  const skipDnsLookup =
+    googleProxyService.isProxyTargetUrl(base) &&
+    googleProxyService.resolveGoogleProxy(db).mode !== 'direct';
+  await assertSafeEndpointUrl(base, {
+    allowLoopback: true,
+    rejectSelfPort: true,
+    skipDnsLookup,
+  });
+}
 function modelToDb(model) {
   if (model == null) return null;
   if (Array.isArray(model)) return JSON.stringify(model);
@@ -70,7 +97,7 @@ function getConfig(db, id) {
 }
 
 function createConfig(db, log, req) {
-  registerSecret(req.api_key);
+  registerConfigSecrets(req);
   registerSecret(normalizeApiKeyForService(req.service_type, req.api_key || ''));
   const now = new Date().toISOString();
   const model = modelToDb(req.model);
@@ -144,7 +171,7 @@ function createConfig(db, log, req) {
 }
 
 function updateConfig(db, log, id, req) {
-  registerSecret(req.api_key);
+  registerConfigSecrets(req);
   const existing = getConfig(db, id);
   if (!existing) return null;
   registerSecret(normalizeApiKeyForService(existing.service_type, req.api_key || ''));
@@ -166,7 +193,13 @@ function updateConfig(db, log, id, req) {
     updates.push('base_url = ?');
     params.push(req.base_url);
   }
-  if (req.api_key != null) {
+  if (req.api_key === undefined || req.clear_api_key === true) {
+    if (req.clear_api_key === true) {
+      updates.push('api_key = ?');
+      params.push('');
+    }
+  } else if (req.api_key != null && String(req.api_key).trim() !== '') {
+    // 仅在显式提供非空 Key 时更新，编辑留空则保留现有密钥
     updates.push('api_key = ?');
     const st = req.service_type != null ? req.service_type : existing.service_type;
     params.push(normalizeApiKeyForService(st, req.api_key));
@@ -191,9 +224,73 @@ function updateConfig(db, log, id, req) {
     updates.push('query_endpoint = ?');
     params.push(req.query_endpoint || '');
   }
-  if (req.settings != null) {
-    updates.push('settings = ?');
-    params.push(req.settings);
+  if (req.settings !== undefined) {
+    let prevSettings = {};
+    if (existing.settings) {
+      try {
+        const p = typeof existing.settings === 'string' ? JSON.parse(existing.settings) : existing.settings;
+        if (p && typeof p === 'object' && !Array.isArray(p)) prevSettings = p;
+      } catch (_) {}
+    }
+    if (req.settings === null) {
+      // 纵深防御：传入 null 时仍保留未显式请求清除的已保存密钥
+      const preserved = {};
+      for (const [key, clearFlag] of [
+        ['kling_access_key', 'clear_kling_access_key'],
+        ['kling_secret_key', 'clear_kling_secret_key'],
+        ['access_key_id', 'clear_access_key_id'],
+        ['secret_access_key', 'clear_secret_access_key'],
+      ]) {
+        const prevVal = prevSettings[key];
+        if (prevVal && String(prevVal).trim() && req[clearFlag] !== true) {
+          preserved[key] = prevVal;
+        }
+      }
+      if (Object.keys(preserved).length > 0) {
+        registerConfigSecrets({ settings: preserved });
+        updates.push('settings = ?');
+        params.push(JSON.stringify(preserved));
+      } else {
+        updates.push('settings = ?');
+        params.push(null);
+      }
+    } else {
+      let nextSettings = req.settings;
+      let parsedNext = null;
+      if (typeof nextSettings === 'string' && nextSettings.trim()) {
+        try { parsedNext = JSON.parse(nextSettings); } catch (_) {}
+      } else if (nextSettings && typeof nextSettings === 'object' && !Array.isArray(nextSettings)) {
+        parsedNext = { ...nextSettings };
+      }
+      if (parsedNext && typeof parsedNext === 'object' && !Array.isArray(parsedNext)) {
+        // 保护 settings 内嵌的敏感密钥：留空且未请求清空时保留原值
+        const hasNewKlingAk = !!(parsedNext.kling_access_key && String(parsedNext.kling_access_key).trim());
+        const hasPrevKlingAk = !!(prevSettings.kling_access_key && String(prevSettings.kling_access_key).trim());
+        if (!hasNewKlingAk && hasPrevKlingAk && req.clear_kling_access_key !== true) {
+          parsedNext.kling_access_key = prevSettings.kling_access_key;
+        }
+        const hasEffectiveKlingAk = !!(parsedNext.kling_access_key && String(parsedNext.kling_access_key).trim());
+        const hasNewKlingSk = !!(parsedNext.kling_secret_key && String(parsedNext.kling_secret_key).trim());
+        const hasPrevKlingSk = !!(prevSettings.kling_secret_key && String(prevSettings.kling_secret_key).trim());
+        if (!hasNewKlingSk && hasPrevKlingSk && hasEffectiveKlingAk && req.clear_kling_secret_key !== true) {
+          parsedNext.kling_secret_key = prevSettings.kling_secret_key;
+        }
+        const hasNewVolcAk = !!(parsedNext.access_key_id && String(parsedNext.access_key_id).trim());
+        const hasPrevVolcAk = !!(prevSettings.access_key_id && String(prevSettings.access_key_id).trim());
+        if (!hasNewVolcAk && hasPrevVolcAk && req.clear_access_key_id !== true) {
+          parsedNext.access_key_id = prevSettings.access_key_id;
+        }
+        const hasNewVolcSk = !!(parsedNext.secret_access_key && String(parsedNext.secret_access_key).trim());
+        const hasPrevVolcSk = !!(prevSettings.secret_access_key && String(prevSettings.secret_access_key).trim());
+        if (parsedNext.auth_mode === 'volc_sign' && !hasNewVolcSk && hasPrevVolcSk && req.clear_secret_access_key !== true) {
+          parsedNext.secret_access_key = prevSettings.secret_access_key;
+        }
+        registerConfigSecrets({ settings: parsedNext });
+        nextSettings = JSON.stringify(parsedNext);
+      }
+      updates.push('settings = ?');
+      params.push(nextSettings);
+    }
   }
   if (typeof req.is_default === 'boolean') {
     updates.push('is_default = ?');
@@ -220,7 +317,7 @@ function deleteConfig(db, log, id) {
 }
 
 function rowToConfig(r) {
-  registerSecret(r.api_key);
+  registerConfigSecrets(r);
   const cfg = {
     id: r.id,
     service_type: r.service_type,
@@ -257,10 +354,11 @@ function rowToConfig(r) {
  * @returns Promise<void> 成功 resolve，失败 reject(error)
  */
 async function testConnection(opts, db = null) {
-  registerSecret(opts.api_key);
+  registerConfigSecrets(opts);
   const base = (opts.base_url || '').replace(/\/$/, '');
   if (!base) throw new Error('base_url 必填');
   if (!opts.api_key) throw new Error('api_key 必填');
+  await assertSafeAiEndpoint(base, db);
   const models = Array.isArray(opts.model) ? opts.model : opts.model != null ? [opts.model] : [];
   const model = models[0] || '';
   if (!model && (opts.provider === 'gemini' || opts.provider === 'google')) throw new Error('model 必填');
@@ -274,8 +372,12 @@ async function testConnection(opts, db = null) {
     const url = base + '/api/v1/nanobanana/record-info?taskId=test-connectivity';
     const res = await fetch(url, {
       method: 'GET',
+      redirect: 'manual',
       headers: { Authorization: 'Bearer ' + (opts.api_key || '') },
     });
+    if (res.status >= 300 && res.status < 400) {
+      throw new Error(`上游返回重定向 (${res.status})，已拒绝自动跟随`);
+    }
     if (res.status === 401 || res.status === 403) {
       const text = await res.text();
       let errMsg = `API Key 无效 (${res.status})`;
@@ -291,7 +393,7 @@ async function testConnection(opts, db = null) {
       // Validate model access without starting a paid Veo operation.
       const res = await googleProxyService.fetchWithGoogleProxy(
         base + '/v1beta/models/' + encodeURIComponent(model),
-        { headers: { 'x-goog-api-key': opts.api_key } },
+        { redirect: 'manual', headers: { 'x-goog-api-key': opts.api_key } },
         db
       );
       if (!res.ok) throw new Error(`Google 视频模型查询失败: ${res.status} ${(await res.text()).slice(0, 200)}`);
@@ -305,6 +407,7 @@ async function testConnection(opts, db = null) {
       url,
       {
         method: 'POST',
+        redirect: 'manual',
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': opts.api_key },
         body: JSON.stringify(body),
       },
@@ -331,9 +434,13 @@ async function testConnection(opts, db = null) {
     const probeBody = JSON.stringify({ model: model || 'speech-02-hd', text: 'hi', stream: false });
     const res = await fetch(probeUrl, {
       method: 'POST',
+      redirect: 'manual',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (opts.api_key || '') },
       body: probeBody,
     });
+    if (res.status >= 300 && res.status < 400) {
+      throw new Error(`上游返回重定向 (${res.status})，已拒绝自动跟随`);
+    }
     if (res.status === 401 || res.status === 403) {
       const text = await res.text();
       let errMsg = `API Key 无效 (${res.status})`;
@@ -373,9 +480,13 @@ async function testConnection(opts, db = null) {
     console.log('[testConnection] DashScope 非文本服务，用 compatible chat 验证 key', { chatUrl, serviceType, model });
     const res = await fetch(chatUrl, {
       method: 'POST',
+      redirect: 'manual',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + opts.api_key },
       body: JSON.stringify(body),
     });
+    if (res.status >= 300 && res.status < 400) {
+      throw new Error(`上游返回重定向 (${res.status})，已拒绝自动跟随`);
+    }
     // 401/403 = key 无效，其他均视为联通
     if (res.status === 401 || res.status === 403) {
       const text = await res.text();
@@ -393,11 +504,15 @@ async function testConnection(opts, db = null) {
     const url = base + chatPath;
     const body = { model: model || '', messages: [{ role: 'user', content: 'hi' }], max_tokens: 1 };
     console.log('[testConnection] 视频服务，用 chat/completions 验证 key', { url, serviceType, model });
-    const res = await fetch(url, {
+    const res = await googleProxyService.fetchWithGoogleProxy(url, {
       method: 'POST',
+      redirect: 'manual',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (opts.api_key || '') },
       body: JSON.stringify(body),
-    });
+    }, db);
+    if (res.status >= 300 && res.status < 400) {
+      throw new Error(`上游返回重定向 (${res.status})，已拒绝自动跟随`);
+    }
     // 401/403 = key 无效；其他（400 模型不存在等）视为联通
     if (res.status === 401 || res.status === 403) {
       const text = await res.text();
@@ -417,6 +532,7 @@ async function testConnection(opts, db = null) {
     console.log('[testConnection] 图片服务', { url, serviceType, model, body });
     const res = await fetch(url, {
       method: 'POST',
+      redirect: 'manual',
       headers: {
         'Content-Type': 'application/json',
         Authorization: 'Bearer ' + (opts.api_key || ''),
@@ -467,6 +583,7 @@ async function testConnection(opts, db = null) {
     url,
     {
       method: 'POST',
+      redirect: 'manual',
       headers: {
         'Content-Type': 'application/json',
         Authorization: 'Bearer ' + (opts.api_key || ''),
@@ -627,10 +744,11 @@ function isRecommendedGeminiModel(modelId, supportedMethods, serviceType) {
  * 所有 Google 域名请求自动遵守 googleProxyService 代理约束。
  */
 async function fetchAvailableModels(opts = {}, db = null) {
-  registerSecret(opts.api_key);
+  registerConfigSecrets(opts);
   const base = String(opts.base_url || '').trim().replace(/\/+$/, '');
   if (!base) throw new Error('请先填写 Base URL');
   if (!opts.api_key) throw new Error('请先填写 API Key');
+  await assertSafeAiEndpoint(base, db);
 
   const provider = String(opts.provider || '').trim().toLowerCase();
   const protocol = String(opts.api_protocol || '').trim().toLowerCase();
@@ -654,7 +772,7 @@ async function fetchAvailableModels(opts = {}, db = null) {
       const url = `${geminiRoot}/v1beta/models?${qs.toString()}`;
       const res = await googleProxyService.fetchWithGoogleProxy(
         url,
-        { method: 'GET', headers: { 'x-goog-api-key': opts.api_key } },
+        { method: 'GET', redirect: 'manual', headers: { 'x-goog-api-key': opts.api_key } },
         db,
         { timeoutMs: 30000 }
       );
@@ -711,6 +829,7 @@ async function fetchAvailableModels(opts = {}, db = null) {
     modelsUrl,
     {
       method: 'GET',
+      redirect: 'manual',
       headers: { Authorization: 'Bearer ' + opts.api_key },
     },
     db,
@@ -766,4 +885,5 @@ module.exports = {
   getVendorLockStatus,
   applyVendorLock,
   bulkUpdateApiKey,
+  registerConfigSecrets,
 };

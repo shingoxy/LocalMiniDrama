@@ -3,11 +3,11 @@
     <template #reference><el-button size="small">图片模型与本地素材</el-button></template>
     <div class="image-settings">
       <strong>图片模型</strong>
-      <p>本次选择覆盖项目默认。本地 Qwen 支持文生图与参考图编辑。提示词优化可能仍使用云端文本服务。</p>
+      <p>本次选择覆盖项目默认。默认使用本地 Krea 2（经 ComfyUI，支持文生图与参考图引导）；也可切换本地 Qwen-Image 2.1 或云端模型。提示词优化可能仍使用云端文本服务。</p>
       <div v-for="use in purposes" :key="use.key" class="selection-row">
         <span>{{ use.label }}</span>
         <el-select v-model="choices[use.key]" size="small" @change="syncOptions">
-          <el-option label="跟随项目 / 本地 Qwen 默认" value="auto" />
+          <el-option label="跟随项目 / 本地 Krea 2 默认" value="auto" />
           <el-option v-for="model in catalogs[use.key] || []" :key="model.key" :label="model.label" :value="model.key" />
         </el-select>
         <el-button v-if="dramaId" size="small" @click="saveDefault(use.key)">保存项目默认</el-button>
@@ -19,7 +19,7 @@
         <el-select v-model="generationMode" size="small" @change="syncOptions">
           <el-option label="自动匹配模式" value="auto" />
           <el-option label="文生图" value="t2i" />
-          <el-option label="参考图编辑（Qwen）" value="edit" />
+          <el-option label="参考图编辑（Krea 2 / Qwen）" value="edit" />
         </el-select>
       </div>
       <div class="settings-row">
@@ -36,7 +36,7 @@
       <strong>ComfyUI（与 H3 共用地址）</strong>
       <div class="settings-row">
         <el-input v-model="settings.comfy_url" size="small" placeholder="http://127.0.0.1:8000" />
-        <el-input v-model="settings.default_size" size="small" placeholder="默认尺寸" />
+        <el-input v-model="settings.default_size" size="small" placeholder="默认尺寸（留空按项目画幅自动高清）" />
         <el-button size="small" @click="saveSettings">保存设置</el-button>
         <el-button size="small" :loading="checking" @click="checkConnection">检查连接与工作流</el-button>
       </div>
@@ -100,7 +100,7 @@ watch(() => props.dramaId, (id, old) => {
   syncOptions()
 }, { immediate: true })
 onUnmounted(() => { stopPolling(); clearImageRequestOptions(props.dramaId) })
-const modelLabel = (key, use) => !key || key === 'auto' || key === 'local:qwen-image-2.1' ? '本地 Qwen-Image 2.1' : catalogs[use]?.find(m => m.key === key)?.label || '已停用，请重新选择'
+const modelLabel = (key, use) => !key || key === 'auto' || key === 'local:krea2' ? '本地 Krea 2 (Moody v3)' : catalogs[use]?.find(m => m.key === key)?.label || '已停用，请重新选择'
 const targetLabel = item => item.character_id ? '人物 ' + item.character_id : item.prop_id ? '道具 ' + item.prop_id : item.storyboard_id ? '分镜 ' + item.storyboard_id + ' / ' + (item.frame_type || '首帧') : item.scene_id ? '场景 ' + item.scene_id : '通用图片'
 async function refresh() {
   try {
@@ -124,7 +124,7 @@ async function loadHistory(checkQueue = true) {
   if (loadingHistory) return
   loadingHistory = true
   try {
-    const result = await imagesAPI.list({ drama_id: props.dramaId || 0, engine: 'comfyui', model_key: 'local:qwen-image-2.1', page_size: 30 })
+    const result = await imagesAPI.list({ drama_id: props.dramaId || 0, engine: 'comfyui', page_size: 30 })
     history.value = result.items || []
     if (checkQueue) { const q = await imagesAPI.queue(); queueText.value = `运行 ${q.queue_running?.length || 0}，排队 ${q.queue_pending?.length || 0}` }
   } catch (e) { queueText.value = e.message } finally { loadingHistory = false }

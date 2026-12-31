@@ -28,9 +28,30 @@ function updateScene(db, log, sceneId, req) {
   if (req.polished_prompt != null) { updates.push('polished_prompt = ?'); params.push(req.polished_prompt); }
   if (req.polished_prompt_single != null) { updates.push('polished_prompt_single = ?'); params.push(req.polished_prompt_single); }
   if (req.image_url != null) { updates.push('image_url = ?'); params.push(req.image_url); }
-  if (req.local_path !== undefined) { updates.push('local_path = ?'); params.push(req.local_path); }
-  if (req.extra_images !== undefined) { updates.push('extra_images = ?'); params.push(req.extra_images ?? null); }
-  if (req.ref_image !== undefined) { updates.push('ref_image = ?'); params.push(req.ref_image ?? null); }
+  const { getStorageRoot, validateStoredLocalPath, validateExtraImagesInput } = require('../utils/storagePathGuard');
+  const storageRoot = getStorageRoot();
+  if (req.local_path !== undefined) {
+    const check = validateStoredLocalPath(req.local_path, storageRoot, { fieldName: 'local_path' });
+    if (!check.ok) return { ok: false, error: check.error, statusCode: 400 };
+    updates.push('local_path = ?');
+    params.push(check.value);
+  }
+  if (req.extra_images !== undefined) {
+    const check = validateExtraImagesInput(req.extra_images, storageRoot);
+    if (!check.ok) return { ok: false, error: check.error, statusCode: 400 };
+    updates.push('extra_images = ?');
+    params.push(check.value ?? null);
+  }
+  if (req.ref_image !== undefined) {
+    const check = validateStoredLocalPath(req.ref_image, storageRoot, {
+      fieldName: 'ref_image',
+      allowHttpUrl: true,
+      allowStaticPrefix: true,
+    });
+    if (!check.ok) return { ok: false, error: check.error, statusCode: 400 };
+    updates.push('ref_image = ?');
+    params.push(check.value ?? null);
+  }
   if (updates.length === 0) return { ok: true };
   params.push(new Date().toISOString(), sceneId);
   db.prepare('UPDATE scenes SET ' + updates.join(', ') + ', updated_at = ? WHERE id = ?').run(...params);
@@ -60,6 +81,13 @@ function deleteScene(db, log, sceneId) {
 }
 
 function createScene(db, log, dramaId, req) {
+  const { getStorageRoot, validateStoredLocalPath, createPathValidationError } = require('../utils/storagePathGuard');
+  let safeLocalPath = req.local_path ?? null;
+  if (req.local_path !== undefined) {
+    const check = validateStoredLocalPath(req.local_path, getStorageRoot(), { fieldName: 'local_path' });
+    if (!check.ok) throw createPathValidationError(check.error);
+    safeLocalPath = check.value ?? null;
+  }
   const now = new Date().toISOString();
   const episodeId = req.episode_id != null ? Number(req.episode_id) : null;
   try {
@@ -73,7 +101,7 @@ function createScene(db, log, dramaId, req) {
       req.time || '',
       req.prompt || '',
       req.image_url ?? null,
-      req.local_path ?? null,
+      safeLocalPath,
       now,
       now
     );
@@ -85,7 +113,7 @@ function createScene(db, log, dramaId, req) {
       const info = db.prepare(
         `INSERT INTO scenes (drama_id, location, time, prompt, image_url, local_path, storyboard_count, status, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, 1, 'pending', ?, ?)`
-      ).run(Number(dramaId), req.location || '', req.time || '', req.prompt || '', req.image_url ?? null, req.local_path ?? null, now, now);
+      ).run(Number(dramaId), req.location || '', req.time || '', req.prompt || '', req.image_url ?? null, safeLocalPath, now, now);
       return getSceneById(db, info.lastInsertRowid);
     }
     throw e;
@@ -234,6 +262,7 @@ async function generateScenePromptOnly(db, log, cfg, sceneId, modelName, style) 
   try {
     fourViewDescription = await aiClient.generateText(db, log, 'text', userPrompt, systemPrompt, {
       model: modelName || undefined,
+      dramaId: sceneRow.drama_id,
       max_tokens: 4000,
     });
   } catch (err) {
@@ -289,6 +318,7 @@ async function generateSceneSinglePromptOnly(db, log, cfg, sceneId, modelName, s
   try {
     singleViewDescription = await aiClient.generateText(db, log, 'text', userPrompt, systemPrompt, {
       model: modelName || undefined,
+      dramaId: sceneRow.drama_id,
       max_tokens: 4000,
     });
   } catch (err) {
@@ -329,6 +359,7 @@ async function generateSceneFourViewImage(db, log, cfg, sceneId, modelName, styl
   let mergedCfg = mergeCfgStyleWithDrama(cfg, dramaFull);
   mergedCfg = applySceneStyleOverride(mergedCfg, style);
   let imagePrompt;
+  const skipAiPolish = imageOptions?.skip_ai_polish === true || imageOptions?.skip_ai_polish === 1 || imageOptions?.skip_ai_polish === 'true';
 
   if (sceneRow.polished_prompt && String(sceneRow.polished_prompt).trim()) {
     imagePrompt = String(sceneRow.polished_prompt).trim();
@@ -344,34 +375,41 @@ async function generateSceneFourViewImage(db, log, cfg, sceneId, modelName, styl
     ].filter(Boolean).join('\n');
     const inputText = sceneDesc || (location || '未知场景');
 
-    const systemPrompt = promptI18n.getScenePolishPrompt(mergedCfg);
-    const userMsg = `请根据以下场景信息，生成四格场景参考图的提示词：\n\n${inputText}`;
-
-    log.info('[场景四视图] Step1 开始生成提示词', { scene_id: sceneId, location, time });
-
-    let fourViewDescription;
-    try {
-      fourViewDescription = await aiClient.generateText(db, log, 'text', userMsg, systemPrompt, {
-        model: modelName || undefined,
-        max_tokens: 4000,
-      });
-    } catch (err) {
-      log.error('[场景四视图] Step1 文本AI失败，降级为直接使用场景描述', { error: err.message });
-      fourViewDescription = inputText;
-    }
-
     const styleEn = (mergedCfg.style.default_style_en || mergedCfg.style.default_style || '').trim();
     const styleZh = (mergedCfg.style.default_style_zh || '').trim();
-    imagePrompt = buildSceneFourViewImagePrompt(fourViewDescription, styleEn, styleZh);
+    if (skipAiPolish) {
+      // 纯生图护栏：跳过文字AI，直接拼接场景描述与画风，不回写 polished_prompt
+      imagePrompt = buildSceneFourViewImagePrompt(inputText, styleEn, styleZh);
+      log.info('[场景四视图] skip_ai_polish 已开启，跳过文字AI直接使用场景描述', { scene_id: sceneId });
+    } else {
+      const systemPrompt = promptI18n.getScenePolishPrompt(mergedCfg);
+      const userMsg = `请根据以下场景信息，生成四格场景参考图的提示词：\n\n${inputText}`;
 
-    // 顺带保存，供下次复用
-    try {
-      db.prepare('UPDATE scenes SET polished_prompt = ?, updated_at = ? WHERE id = ?').run(
-        imagePrompt, new Date().toISOString(), Number(sceneId)
-      );
-    } catch (_) {}
+      log.info('[场景四视图] Step1 开始生成提示词', { scene_id: sceneId, location, time });
 
-    log.info('[场景四视图] Step1 完成，开始Step2生图', { scene_id: sceneId });
+      let fourViewDescription;
+      try {
+        fourViewDescription = await aiClient.generateText(db, log, 'text', userMsg, systemPrompt, {
+          model: modelName || undefined,
+          dramaId: sceneRow.drama_id,
+          max_tokens: 4000,
+        });
+      } catch (err) {
+        log.error('[场景四视图] Step1 文本AI失败，降级为直接使用场景描述', { error: err.message });
+        fourViewDescription = inputText;
+      }
+
+      imagePrompt = buildSceneFourViewImagePrompt(fourViewDescription, styleEn, styleZh);
+
+      // 顺带保存，供下次复用
+      try {
+        db.prepare('UPDATE scenes SET polished_prompt = ?, updated_at = ? WHERE id = ?').run(
+          imagePrompt, new Date().toISOString(), Number(sceneId)
+        );
+      } catch (_) {}
+
+      log.info('[场景四视图] Step1 完成，开始Step2生图', { scene_id: sceneId });
+    }
   }
 
   const imageGen = imageClient.createAndGenerateImage(db, log, {
@@ -407,6 +445,7 @@ async function generateSceneSingleImage(db, log, cfg, sceneId, modelName, style,
   let mergedCfg = mergeCfgStyleWithDrama(cfg, dramaFull);
   mergedCfg = applySceneStyleOverride(mergedCfg, style);
   let imagePrompt;
+  const skipAiPolish = imageOptions?.skip_ai_polish === true || imageOptions?.skip_ai_polish === 1 || imageOptions?.skip_ai_polish === 'true';
 
   // 注意：单图模式只检查 polished_prompt_single，即使 polished_prompt（四宫格）有值也不复用
   // 这样可以兼容老数据（老数据 polished_prompt 是四宫格内容，不能用于单图）
@@ -424,33 +463,40 @@ async function generateSceneSingleImage(db, log, cfg, sceneId, modelName, style,
     ].filter(Boolean).join('\n');
     const inputText = sceneDesc || (location || '未知场景');
 
-    const systemPrompt = promptI18n.getScenePolishPromptSingle(mergedCfg);
-    const userMsg = `请根据以下场景信息，生成单图场景参考图的提示词：\n\n${inputText}`;
-
-    log.info('[场景单图] Step1 开始生成提示词', { scene_id: sceneId, location, time });
-
-    let singleViewDescription;
-    try {
-      singleViewDescription = await aiClient.generateText(db, log, 'text', userMsg, systemPrompt, {
-        model: modelName || undefined,
-        max_tokens: 4000,
-      });
-    } catch (err) {
-      log.error('[场景单图] Step1 文本AI失败，降级为直接使用场景描述', { error: err.message });
-      singleViewDescription = inputText;
-    }
-
     const styleEn = (mergedCfg.style.default_style_en || mergedCfg.style.default_style || '').trim();
     const styleZh = (mergedCfg.style.default_style_zh || '').trim();
-    imagePrompt = buildSceneSingleImagePrompt(singleViewDescription, styleEn, styleZh);
+    if (skipAiPolish) {
+      // 纯生图护栏：跳过文字AI，直接拼接场景描述与画风，不回写 polished_prompt_single
+      imagePrompt = buildSceneSingleImagePrompt(inputText, styleEn, styleZh);
+      log.info('[场景单图] skip_ai_polish 已开启，跳过文字AI直接使用场景描述', { scene_id: sceneId });
+    } else {
+      const systemPrompt = promptI18n.getScenePolishPromptSingle(mergedCfg);
+      const userMsg = `请根据以下场景信息，生成单图场景参考图的提示词：\n\n${inputText}`;
 
-    try {
-      db.prepare('UPDATE scenes SET polished_prompt_single = ?, updated_at = ? WHERE id = ?').run(
-        imagePrompt, new Date().toISOString(), Number(sceneId)
-      );
-    } catch (_) {}
+      log.info('[场景单图] Step1 开始生成提示词', { scene_id: sceneId, location, time });
 
-    log.info('[场景单图] Step1 完成，开始Step2生图', { scene_id: sceneId });
+      let singleViewDescription;
+      try {
+        singleViewDescription = await aiClient.generateText(db, log, 'text', userMsg, systemPrompt, {
+          model: modelName || undefined,
+          dramaId: sceneRow.drama_id,
+          max_tokens: 4000,
+        });
+      } catch (err) {
+        log.error('[场景单图] Step1 文本AI失败，降级为直接使用场景描述', { error: err.message });
+        singleViewDescription = inputText;
+      }
+
+      imagePrompt = buildSceneSingleImagePrompt(singleViewDescription, styleEn, styleZh);
+
+      try {
+        db.prepare('UPDATE scenes SET polished_prompt_single = ?, updated_at = ? WHERE id = ?').run(
+          imagePrompt, new Date().toISOString(), Number(sceneId)
+        );
+      } catch (_) {}
+
+      log.info('[场景单图] Step1 完成，开始Step2生图', { scene_id: sceneId });
+    }
   }
 
   const imageGen = imageClient.createAndGenerateImage(db, log, {
@@ -489,7 +535,7 @@ async function extractSceneFromImage(db, log, cfg, sceneId) {
 
   let prompt;
   try {
-    prompt = await generateTextWithVision(db, log, 'text', userPrompt, systemPrompt, imgSrc, { max_tokens: 2000 });
+    prompt = await generateTextWithVision(db, log, 'text', userPrompt, systemPrompt, imgSrc, { max_tokens: 2000, skipContentMode: true });
   } catch (err) {
     log.error('[extractSceneFromImage] AI 调用失败', { sceneId, error: err.message });
     const errMsg = /image|vision|visual|multimodal/i.test(err.message)

@@ -1,5 +1,6 @@
 const settingsService = require('../services/settingsService');
 const googleProxyService = require('../services/googleProxyService');
+const contentModeService = require('../services/contentModeService');
 const response = require('../response');
 const { loadConfig } = require('../config');
 const { resolveVideoGenerationTimeoutMinutes } = require('../config/videoGeneration');
@@ -65,6 +66,26 @@ function updateGenerationSettings(db) {
 }
 
 /** GET /settings/google-proxy — 获取 Google API 代理配置（不返回密码明文） */
+function getContentModeSettings(db) {
+  return (req, res) => {
+    response.success(res, { default_mode: contentModeService.getGlobalDefaultMode(db) });
+  };
+}
+
+/** PUT /settings/content-mode — 更新全局默认内容模式 */
+function updateContentModeSettings(db) {
+  return (req, res) => {
+    try {
+      const body = req.body || {};
+      const mode = body.default_mode ?? body.mode;
+      const saved = contentModeService.updateGlobalDefaultMode(db, mode);
+      response.success(res, { default_mode: saved });
+    } catch (err) {
+      return response.badRequest(res, err.message || '内容模式参数错误');
+    }
+  };
+}
+
 function getGoogleProxy(db) {
   return (req, res) => {
     response.success(res, googleProxyService.getPublicConfig(db));
@@ -115,6 +136,8 @@ module.exports = function settingsRoutes(db, cfg, log) {
     updateLanguage: updateLanguage(cfg, log),
     getGenerationSettings: getGenerationSettings(db),
     updateGenerationSettings: updateGenerationSettings(db),
+    getContentModeSettings: getContentModeSettings(db),
+    updateContentModeSettings: updateContentModeSettings(db),
     getGoogleProxy: getGoogleProxy(db),
     updateGoogleProxy: updateGoogleProxy(db, log),
     testGoogleProxy: testGoogleProxy(db, log),

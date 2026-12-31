@@ -1,3 +1,5 @@
+const { resolveEpisodeSourceText } = require('../utils/episodeSourceText');
+
 /**
  * 全能片段（Omni / Seedance 多图参考）用户消息构建：供「生成」与「润色」共用。
  * @param {import('better-sqlite3').Database} db
@@ -351,10 +353,10 @@ function buildUniversalSegmentUserPromptBundle(db, sbId, reqBody, opts = {}) {
   let episodeScript = '';
   let episodeTableTitle = '';
   try {
-    const ep = db.prepare('SELECT script_content, title FROM episodes WHERE id = ? AND deleted_at IS NULL').get(sb.episode_id);
+    const ep = db.prepare('SELECT description, script_content, title FROM episodes WHERE id = ? AND deleted_at IS NULL').get(sb.episode_id);
     if (ep) {
       episodeTableTitle = (ep.title && String(ep.title).trim()) || '';
-      episodeScript = ep.script_content != null ? String(ep.script_content) : '';
+      episodeScript = resolveEpisodeSourceText(ep);
     }
   } catch (_) {}
   const SCRIPT_CAP = 20000;

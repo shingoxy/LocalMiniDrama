@@ -4,6 +4,7 @@ const aiClient = require('./aiClient');
 const promptI18n = require('./promptI18n');
 const sceneService = require('./sceneService');
 const { safeParseAIJSON, extractFirstArray } = require('../utils/safeJson');
+const { resolveEpisodeSourceText } = require('../utils/episodeSourceText');
 
 function normalizeLanguage(language) {
   const lang = (language || '').toString().trim().toLowerCase();
@@ -22,7 +23,7 @@ function withLanguage(cfg, language) {
   };
 }
 
-async function translatePromptToChinese(db, log, model, prompt) {
+async function translatePromptToChinese(db, log, model, prompt, dramaId = null) {
   const userPrompt =
     '请将以下场景图像提示词翻译为中文，保留风格词或比例（如 realistic、16:9）原样，直接返回翻译后的中文提示词，不要解释：\n' +
     prompt;
@@ -31,6 +32,8 @@ async function translatePromptToChinese(db, log, model, prompt) {
     model: model || undefined,
     temperature: 0.2,
     max_tokens: 400,
+    dramaId,
+    contentModePurpose: 'translation',
   });
   return (text || '').toString().trim();
 }
@@ -41,7 +44,7 @@ async function extractBackgroundsFromScript(db, cfg, log, scriptContent, dramaId
   const prompt = (promptI18n.getLanguage(cfg) === 'en' ? '[Script Content]\n' : '【剧本内容】\n') + scriptContent;
   console.log('systemPrompt', systemPrompt);
   console.log('prompt', prompt);
-  const text = await aiClient.generateText(db, log, 'text', prompt, systemPrompt, { scene_key: 'scene_extraction', model: model || undefined, temperature: 0.7 });
+  const text = await aiClient.generateText(db, log, 'text', prompt, systemPrompt, { scene_key: 'scene_extraction', model: model || undefined, temperature: 0.7, dramaId });
   let list = [];
   try {
     const parsed = safeParseAIJSON(text, log);
@@ -59,13 +62,13 @@ async function extractBackgroundsFromScript(db, cfg, log, scriptContent, dramaId
 
 async function processBackgroundExtraction(db, cfg, log, taskID, episodeId, model, style, language) {
   taskService.updateTaskStatus(db, taskID, 'processing', 0, '正在提取场景信息...');
-  const episode = db.prepare('SELECT id, drama_id, script_content FROM episodes WHERE id = ? AND deleted_at IS NULL').get(Number(episodeId));
+  const episode = db.prepare('SELECT id, drama_id, description, script_content FROM episodes WHERE id = ? AND deleted_at IS NULL').get(Number(episodeId));
   if (!episode) {
     taskService.updateTaskStatus(db, taskID, 'failed', 0, '剧集信息不存在');
     return;
   }
-  const scriptContent = episode.script_content;
-  if (!scriptContent || !String(scriptContent).trim()) {
+  const scriptContent = resolveEpisodeSourceText(episode);
+  if (!scriptContent) {
     taskService.updateTaskStatus(db, taskID, 'failed', 0, '剧本内容为空');
     return;
   }
@@ -119,24 +122,26 @@ async function processBackgroundExtraction(db, cfg, log, taskID, episodeId, mode
     return;
   }
   if (effectiveLanguage === 'zh') {
-    const translated = await Promise.all(
-      (backgroundsInfo || []).map(async (bg) => {
-        const original = (bg.prompt || '').toString().trim();
-        if (!original || hasChinese(original)) return bg;
-        try {
-          const translatedPrompt = await translatePromptToChinese(db, log, model, original);
-          if (!translatedPrompt) return bg;
-          return { ...bg, prompt: translatedPrompt };
-        } catch (err) {
-          log.warn('Background prompt translate failed', { error: err.message, task_id: taskID });
-          return bg;
-        }
-      })
-    );
+    const translated = [];
+    for (const bg of backgroundsInfo || []) {
+      const original = (bg.prompt || '').toString().trim();
+      if (!original || hasChinese(original)) {
+        translated.push(bg);
+        continue;
+      }
+      try {
+        const translatedPrompt = await translatePromptToChinese(db, log, model, original, episode.drama_id);
+        translated.push(translatedPrompt ? { ...bg, prompt: translatedPrompt } : bg);
+      } catch (err) {
+        log.warn('Background prompt translate failed', { error: err.message, task_id: taskID });
+        translated.push(bg);
+      }
+    }
     backgroundsInfo = translated;
   }
   sceneService.deleteScenesByEpisodeId(db, log, episodeId);
   const scenes = [];
+  const pendingScenePrompts = [];
   for (const bg of backgroundsInfo) {
     const scene = sceneService.createSceneForEpisode(db, log, episode.drama_id, episodeId, {
       location: bg.location,
@@ -145,16 +150,19 @@ async function processBackgroundExtraction(db, cfg, log, taskID, episodeId, mode
     });
     if (scene) {
       scenes.push(scene);
-      // polished_prompt 是完整四视图图片提示词，提取后始终为空，需要异步预生成
-      if (effectiveCfg) {
-        const capturedStyle = style;
-        setImmediate(() => {
-          sceneService.generateScenePromptOnly(db, log, effectiveCfg, scene.id, undefined, capturedStyle).catch((err) => {
-            log.warn('[提取场景] 预生成polished_prompt失败', { scene_id: scene.id, error: err.message });
-          });
+      // polished_prompt 是完整四视图图片提示词，提取后始终为空，收集后串行预生成
+      if (effectiveCfg) pendingScenePrompts.push(scene.id);
+    }
+  }
+  if (pendingScenePrompts.length > 0) {
+    const capturedStyle = style;
+    setImmediate(async () => {
+      for (const sceneId of pendingScenePrompts) {
+        await sceneService.generateScenePromptOnly(db, log, effectiveCfg, sceneId, undefined, capturedStyle).catch((err) => {
+          log.warn('[提取场景] 预生成polished_prompt失败', { scene_id: sceneId, error: err.message });
         });
       }
-    }
+    });
   }
   taskService.updateTaskResult(db, taskID, {
     scenes,
@@ -166,9 +174,9 @@ async function processBackgroundExtraction(db, cfg, log, taskID, episodeId, mode
 }
 
 function extractBackgroundsForEpisode(db, cfg, log, episodeId, model, style, language) {
-  const episode = db.prepare('SELECT id, drama_id, script_content FROM episodes WHERE id = ? AND deleted_at IS NULL').get(Number(episodeId));
+  const episode = db.prepare('SELECT id, drama_id, description, script_content FROM episodes WHERE id = ? AND deleted_at IS NULL').get(Number(episodeId));
   if (!episode) throw new Error('episode not found');
-  if (!episode.script_content || !String(episode.script_content).trim()) {
+  if (!resolveEpisodeSourceText(episode)) {
     throw new Error('episode has no script content');
   }
   // 读取项目的 aspect_ratio，覆盖全局 cfg 中的 default_image_ratio，使 promptI18n 生成正确比例的提示词

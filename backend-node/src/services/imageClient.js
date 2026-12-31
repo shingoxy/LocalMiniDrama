@@ -10,12 +10,16 @@ const { loadConfig } = require('../config');
 const { postJSONWithTimeout } = require('./aiClient');
 const seedance2AssetGuards = require('../utils/seedance2AssetGuards');
 const { imageResponseMetadata, saveImageResponseMetadata } = require('./arkImageSource');
+const contentModeService = require('./contentModeService');
 
 /** 图生 POST 使用 Node http(s)，默认 10 分钟，避免 undici fetch 大包体/慢链路下模糊失败 */
 const IMAGE_HTTP_TIMEOUT_MS = 600000;
 
-// 多参考图时注入到所有支持 negative_prompt 的模型，防止生成分割/拼贴布局；同时加入安全词以减少敏感拦截
-const ANTI_SPLIT_NEGATIVE_PROMPT = 'nsfw, nudity, naked, violence, blood, gore, sensitive content, split panels, side-by-side layout, collage, diptych, triptych, grid layout, multiple panels, comparison view, composite image, two images in one frame';
+// 布局约束与内容安全词分离：布局约束所有模式都保留，内容安全词只在标准模式自动注入。
+const LAYOUT_NEGATIVE_PROMPT = 'split panels, side-by-side layout, collage, diptych, triptych, grid layout, multiple panels, comparison view, composite image, two images in one frame';
+const CONTENT_SAFETY_NEGATIVE_PROMPT = 'nsfw, nudity, naked, violence, blood, gore, sensitive content';
+// 兼容旧调用方：标准模式的完整自动负面词
+const ANTI_SPLIT_NEGATIVE_PROMPT = `${CONTENT_SAFETY_NEGATIVE_PROMPT}, ${LAYOUT_NEGATIVE_PROMPT}`;
 
 function mergeNegativePromptFragments(auto, user) {
   const a = (auto || '').trim();
@@ -890,12 +894,26 @@ function resolveImageRef(value, filesBaseUrl, storageLocalPath) {
     if (afterStatic) relPath = afterStatic.replace(/^\//, '');
     else return s;
   } else if (storageLocalPath) {
-    relPath = s.replace(/^\//, '');
+    if (s.startsWith('/static/')) relPath = s.slice('/static/'.length);
+    else if (s.startsWith('/') || s.startsWith('\\') || /^[a-zA-Z]:/.test(s)) return null;
+    else relPath = s;
   }
   if (!relPath) return toPublicUrl(s);
-  const filePath = path.join(storageLocalPath, relPath);
+  const { resolveContainedStorageFile, safeDecodeStaticRel } = require('../utils/storagePathGuard');
+  const decodedRel = safeDecodeStaticRel(relPath);
+  if (!decodedRel) return null;
+  // 先校验边界：越界（..、绝对路径、盘符、目录外符号链接）直接拒绝返回 null，避免回退泄露
+  const checkedBoundary = resolveContainedStorageFile(storageLocalPath, decodedRel.replace(/\//g, path.sep), {
+    allowAbsolute: false,
+    requireFile: false,
+  });
+  if (!checkedBoundary) return null;
+  const filePath = resolveContainedStorageFile(storageLocalPath, decodedRel.replace(/\//g, path.sep), {
+    allowAbsolute: false,
+    requireFile: true,
+  });
+  if (!filePath) return toPublicUrl(s);
   try {
-    if (!fs.existsSync(filePath)) return toPublicUrl(s);
     const buf = fs.readFileSync(filePath);
     const ext = path.extname(filePath).toLowerCase();
     const mime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.bmp': 'image/bmp' }[ext] || 'image/png';
@@ -908,7 +926,7 @@ function resolveImageRef(value, filesBaseUrl, storageLocalPath) {
 // 通义万象：支持参考图（角色/场景），content 为 [text, image, image, ...]；本地调试时参考图可转 base64
 // 通义千问 qwen-image：仅支持 content 中一个 text，用同步接口，parameters 不含 stream/enable_interleave
 async function callDashScopeImageApi(config, log, opts) {
-  const { prompt, model, size, image_gen_id, reference_image_urls, files_base_url, storage_local_path, negative_prompt } = opts;
+  const { prompt, model, size, image_gen_id, reference_image_urls, files_base_url, storage_local_path, negative_prompt, default_negative_prompt } = opts;
   const base = (config.base_url || '').replace(/\/$/, '');
   const url = base + (config.endpoint || '/api/v1/services/aigc/multimodal-generation/generation');
   if (!url.includes('dashscope')) {
@@ -1012,7 +1030,7 @@ async function callDashScopeImageApi(config, log, opts) {
       size: dashScopeSize(size),
       stream,
       // 多张参考图时注入 negative_prompt，防止生成分割/拼贴布局
-      ...(hasRefs ? { negative_prompt: negative_prompt || ANTI_SPLIT_NEGATIVE_PROMPT } : (negative_prompt ? { negative_prompt } : {})),
+      ...(hasRefs ? { negative_prompt: negative_prompt || default_negative_prompt || LAYOUT_NEGATIVE_PROMPT } : (negative_prompt ? { negative_prompt } : {})),
     },
   };
   const contentSummary = content.map((p) => (p.text != null ? 'text' : p.image && p.image.startsWith('data:') ? 'image(base64)' : 'image(url)'));
@@ -1160,17 +1178,16 @@ function deleteProxyCache(db, cacheKey) {
 /** 探测图床 URL 是否仍可访问（远端拉取失败时视为失效） */
 async function isProxyUrlAlive(url, timeoutMs = 8000) {
   if (!url || !/^https?:\/\//i.test(url)) return false;
-  const opts = { method: 'HEAD', signal: AbortSignal.timeout(timeoutMs), redirect: 'follow' };
+  const { fetchSafeRemoteUrl } = require('../utils/remoteUrlGuard');
   try {
-    let res = await fetch(url, opts);
+    let res = await fetchSafeRemoteUrl(url, { method: 'HEAD' }, { maxRedirects: 3, timeoutMs });
     if (res.ok) return true;
     if (res.status === 405 || res.status === 501) {
-      res = await fetch(url, {
-        method: 'GET',
-        headers: { Range: 'bytes=0-0' },
-        signal: AbortSignal.timeout(timeoutMs),
-        redirect: 'follow',
-      });
+      res = await fetchSafeRemoteUrl(
+        url,
+        { method: 'GET', headers: { Range: 'bytes=0-0' } },
+        { maxRedirects: 3, timeoutMs }
+      );
     }
     return res.ok || res.status === 206;
   } catch (_) {
@@ -1275,7 +1292,8 @@ async function callGeminiImageApi(db, config, log, opts) {
       imageBuffer = Buffer.from(m[2], 'base64');
     } else {
       try {
-        const imgRes = await fetch(resolved, { method: 'GET' });
+        const { fetchSafeRemoteUrl } = require('../utils/remoteUrlGuard');
+        const imgRes = await fetchSafeRemoteUrl(resolved, { method: 'GET' }, { maxRedirects: 5, timeoutMs: 30000 });
         if (!imgRes.ok) {
           log.warn('[Gemini图生] 参考图 HTTP 读取失败，跳过', { image_gen_id, ref_index: i, status: imgRes.status, url: resolved.slice(0, 80) });
           continue;
@@ -1528,7 +1546,11 @@ async function callImageApi(db, log, opts) {
   const refCountForNeg = Array.isArray(opts.reference_image_urls) ? opts.reference_image_urls.filter(Boolean).length : 0;
   // Seedream/Volcengine 模型强制启用安全词负面提示，其他模型仅在多参考图时启用
   const isVolcOrSeedream = (protocol === 'volcengine' || /seedream|doubao/i.test(model));
-  const autoNegativePrompt = (refCountForNeg > 1 || isVolcOrSeedream) ? ANTI_SPLIT_NEGATIVE_PROMPT : '';
+  const effectiveContentMode = contentModeService.resolveEffectiveMode(db, { dramaId: drama_id });
+  const autoNegativePrompt = (refCountForNeg > 1 || isVolcOrSeedream)
+    ? (effectiveContentMode === 'adult' ? LAYOUT_NEGATIVE_PROMPT : ANTI_SPLIT_NEGATIVE_PROMPT)
+    : '';
+  const defaultParallelNegative = effectiveContentMode === 'adult' ? LAYOUT_NEGATIVE_PROMPT : ANTI_SPLIT_NEGATIVE_PROMPT;
   const userNegFragment = (user_negative_prompt && String(user_negative_prompt).trim()) || '';
   const mergedNegativePrompt = mergeNegativePromptFragments(autoNegativePrompt, userNegFragment);
 
@@ -1539,6 +1561,7 @@ async function callImageApi(db, log, opts) {
       files_base_url: opts.files_base_url,
       storage_local_path: opts.storage_local_path,
       negative_prompt: mergedNegativePrompt,
+      default_negative_prompt: defaultParallelNegative,
     });
   }
 
@@ -1837,36 +1860,48 @@ function createAndGenerateImage(db, log, opts) {
       }
       taskService.updateTaskResult(db, taskId, { image_generation_id: imageGenId, image_url: result.image_url, local_path: localPath, status: 'completed' });
       if (charIdNum != null) {
-        try {
-          // 旧图追加到 extra_images，与上传逻辑保持一致
-          const oldChar = db
-            .prepare('SELECT local_path, image_url, extra_images, seedance2_asset FROM characters WHERE id = ?')
-            .get(charIdNum);
-          const oldPath = oldChar?.local_path || oldChar?.image_url || '';
-          let extras = [];
-          try { extras = oldChar?.extra_images ? JSON.parse(oldChar.extra_images) : []; } catch (_) {}
-          if (!Array.isArray(extras)) extras = [];
-          if (oldPath && !extras.includes(oldPath)) extras.push(oldPath);
-          const extraJson = extras.length ? JSON.stringify(extras) : null;
-          seedance2AssetGuards.markStaleOnCharacterMainImageDrift(db, log, { ...oldChar, id: charIdNum }, {
-            image_url: result.image_url,
-            local_path: localPath,
-          });
-          db.prepare('UPDATE characters SET image_url = ?, local_path = ?, extra_images = ?, updated_at = ? WHERE id = ?').run(
+        const isNsfwSlot = opts.variant === 'nsfw' || opts.target === 'nsfw';
+        if (isNsfwSlot) {
+          // 绑定 NSFW 槽位只更新 nsfw_image_url/nsfw_local_path，绝不覆盖 SFW 主图或触发 Seedance 过期
+          db.prepare('UPDATE characters SET nsfw_image_url = ?, nsfw_local_path = ?, updated_at = ? WHERE id = ?').run(
             result.image_url,
             localPath,
-            extraJson,
             now2,
             charIdNum
           );
-        } catch (e) {
-          if ((e.message || '').includes('local_path') || (e.message || '').includes('extra_images')) {
-            db.prepare('UPDATE characters SET image_url = ?, updated_at = ? WHERE id = ?').run(result.image_url, now2, charIdNum);
-          } else {
-            throw e;
+          log.info('Character NSFW image updated', { character_id: charIdNum, image_url: result.image_url, local_path: localPath });
+        } else {
+          try {
+            // 旧图追加到 extra_images，与上传逻辑保持一致
+            const oldChar = db
+              .prepare('SELECT local_path, image_url, extra_images, seedance2_asset FROM characters WHERE id = ?')
+              .get(charIdNum);
+            const oldPath = oldChar?.local_path || oldChar?.image_url || '';
+            let extras = [];
+            try { extras = oldChar?.extra_images ? JSON.parse(oldChar.extra_images) : []; } catch (_) {}
+            if (!Array.isArray(extras)) extras = [];
+            if (oldPath && !extras.includes(oldPath)) extras.push(oldPath);
+            const extraJson = extras.length ? JSON.stringify(extras) : null;
+            seedance2AssetGuards.markStaleOnCharacterMainImageDrift(db, log, { ...oldChar, id: charIdNum }, {
+              image_url: result.image_url,
+              local_path: localPath,
+            });
+            db.prepare('UPDATE characters SET image_url = ?, local_path = ?, extra_images = ?, updated_at = ? WHERE id = ?').run(
+              result.image_url,
+              localPath,
+              extraJson,
+              now2,
+              charIdNum
+            );
+          } catch (e) {
+            if ((e.message || '').includes('local_path') || (e.message || '').includes('extra_images')) {
+              db.prepare('UPDATE characters SET image_url = ?, updated_at = ? WHERE id = ?').run(result.image_url, now2, charIdNum);
+            } else {
+              throw e;
+            }
           }
+          log.info('Character image updated', { character_id: charIdNum, image_url: result.image_url, local_path: localPath });
         }
-        log.info('Character image updated', { character_id: charIdNum, image_url: result.image_url, local_path: localPath });
       }
       if (sceneIdNum != null) {
         try {
@@ -2015,6 +2050,9 @@ module.exports = {
   callImageApi,
   createAndGenerateImage,
   resolveAssetUserNegativeForApi,
+  LAYOUT_NEGATIVE_PROMPT,
+  CONTENT_SAFETY_NEGATIVE_PROMPT,
+  ANTI_SPLIT_NEGATIVE_PROMPT,
   getStoryboardReferenceLimits,
   canAddStoryboardCharacterRef,
   canAddStoryboardObjectRef,
@@ -2031,4 +2069,5 @@ module.exports = {
   deleteProxyCache,
   isProxyUrlAlive,
   setProxyCache,
+  resolveImageRef,
 };

@@ -148,3 +148,33 @@ describe('POST /scenes/:id/generate-prompt honors mode (issue #29)', () => {
     assert.equal(res.payload.data.polished_prompt, '四宫格提示词');
   });
 });
+
+describe('dramaService.getDrama exposes scenes.polished_prompt_single', () => {
+  it('returns polished_prompt_single on both drama.scenes and episode.scenes', () => {
+    const Database = require('better-sqlite3');
+    const dramaService = require('../src/services/dramaService');
+    const db = new Database(':memory:');
+    const oldLog = console.log;
+    console.log = () => {};
+    try {
+      require('../src/db/migrate').runMigrationsAndEnsure(db);
+    } finally {
+      console.log = oldLog;
+    }
+    try {
+      db.prepare("INSERT INTO dramas(id,title,metadata) VALUES(1,'Scene Prompt Test','{}')").run();
+      db.prepare('INSERT INTO episodes(id,drama_id,episode_number) VALUES(1,1,1)').run();
+      db.prepare(
+        `INSERT INTO scenes(id,drama_id,episode_id,location,time,prompt,polished_prompt,polished_prompt_single)
+         VALUES(1,1,1,'客厅','清晨','原始描述','四宫格完整提示词','单图完整提示词')`
+      ).run();
+      const drama = dramaService.getDrama(db, 1);
+      assert.equal(drama.scenes[0].polished_prompt, '四宫格完整提示词');
+      assert.equal(drama.scenes[0].polished_prompt_single, '单图完整提示词');
+      assert.equal(drama.episodes[0].scenes[0].polished_prompt, '四宫格完整提示词');
+      assert.equal(drama.episodes[0].scenes[0].polished_prompt_single, '单图完整提示词');
+    } finally {
+      db.close();
+    }
+  });
+});

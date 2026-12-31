@@ -102,7 +102,7 @@
               />
             </div>
             <div class="episode-title">{{ ep.title || '未命名' }}</div>
-            <div class="episode-preview">{{ (ep.script_content || '').slice(0, 20) || '暂无剧本' }}</div>
+            <div class="episode-preview">{{ resolveEpisodeScriptText(ep).slice(0, 20) || '暂无剧本' }}</div>
             <div class="episode-stats">
               <span class="ep-stat">
                 <span class="ep-stat-num">{{ ep.storyboards?.length ?? 0 }}</span> 分镜
@@ -548,6 +548,7 @@ import { ArrowLeft, VideoPlay, Plus, Delete, Sunny, Moon, PictureFilled, Grid } 
 import EpisodeBatchImportDialog from '@/components/EpisodeBatchImportDialog.vue'
 import StylePickerButton from '@/components/StylePickerButton.vue'
 import { useTheme } from '@/composables/useTheme'
+import { resolveEpisodeScriptText } from '@/utils/episodeScriptText'
 import { dramaAPI } from '@/api/drama'
 import { characterLibraryAPI } from '@/api/characterLibrary'
 import { sceneLibraryAPI } from '@/api/sceneLibrary'

@@ -10,9 +10,15 @@ function routes(db, cfg, log, uploadService) {
     getOne: (req, res) => {
       try {
         const row = db.prepare(
-          'SELECT id, drama_id, name, role, appearance, description, personality, voice_style, image_url, local_path, polished_prompt, four_view_image_url, identity_anchors, seedance2_asset, seedance2_voice_asset, negative_prompt, updated_at FROM characters WHERE id = ? AND deleted_at IS NULL'
+          'SELECT id, drama_id, name, role, appearance, description, personality, voice_style, image_url, local_path, polished_prompt, polished_prompt_sfw, polished_prompt_nsfw, four_view_image_url, nsfw_image_url, nsfw_local_path, identity_anchors, seedance2_asset, seedance2_voice_asset, negative_prompt, nsfw_level, adult_profile, aliases, multi_seed, updated_at FROM characters WHERE id = ? AND deleted_at IS NULL'
         ).get(Number(req.params.id));
         if (!row) return response.notFound(res, '角色不存在');
+        try {
+          const parsedAliases = JSON.parse(row.aliases || '[]');
+          row.aliases = Array.isArray(parsedAliases) ? parsedAliases : [];
+        } catch (_) {
+          row.aliases = [];
+        }
         if (row.seedance2_asset) {
           try {
             row.seedance2_asset = JSON.parse(row.seedance2_asset);
@@ -165,13 +171,42 @@ function routes(db, cfg, log, uploadService) {
           .prepare('SELECT id, local_path, image_url, seedance2_asset FROM characters WHERE id = ? AND deleted_at IS NULL')
           .get(charIdNum);
         if (!prevFull) return response.notFound(res, '角色不存在');
-        const nextImg = body.image_url !== undefined ? body.image_url : prevFull.image_url;
-        const nextLp = body.local_path !== undefined ? body.local_path : prevFull.local_path;
-        seedance2AssetGuards.markStaleOnCharacterMainImageDrift(db, log, prevFull, {
-          image_url: nextImg,
-          local_path: nextLp,
-        });
-        // 只有明确传了 image_url 时才更新主图，避免只传 ref_image 时清掉主图
+        const { getStorageRoot, validateStoredLocalPath, validateExtraImagesInput } = require('../utils/storagePathGuard');
+        const storageRoot = getStorageRoot(cfg);
+        if (body.local_path !== undefined) {
+          const check = validateStoredLocalPath(body.local_path, storageRoot, { fieldName: 'local_path' });
+          if (!check.ok) return response.badRequest(res, check.error);
+          body.local_path = check.value;
+        }
+        if (body.nsfw_local_path !== undefined) {
+          const check = validateStoredLocalPath(body.nsfw_local_path, storageRoot, { fieldName: 'nsfw_local_path' });
+          if (!check.ok) return response.badRequest(res, check.error);
+          body.nsfw_local_path = check.value;
+        }
+        if (body.ref_image !== undefined) {
+          const check = validateStoredLocalPath(body.ref_image, storageRoot, {
+            fieldName: 'ref_image',
+            allowHttpUrl: true,
+            allowStaticPrefix: true,
+          });
+          if (!check.ok) return response.badRequest(res, check.error);
+          body.ref_image = check.value;
+        }
+        if (body.extra_images !== undefined) {
+          const check = validateExtraImagesInput(body.extra_images, storageRoot);
+          if (!check.ok) return response.badRequest(res, check.error);
+          body.extra_images = check.value;
+        }
+        const hasMainImagePatch = body.image_url !== undefined || body.local_path !== undefined;
+        if (hasMainImagePatch) {
+          const nextImg = body.image_url !== undefined ? body.image_url : prevFull.image_url;
+          const nextLp = body.local_path !== undefined ? body.local_path : prevFull.local_path;
+          seedance2AssetGuards.markStaleOnCharacterMainImageDrift(db, log, prevFull, {
+            image_url: nextImg,
+            local_path: nextLp,
+          });
+        }
+        // 只有明确传了 image_url 时才更新主图，避免只传 ref_image 或 NSFW 字段时清掉/影响主图
         if (body.image_url !== undefined) {
           const out = characterLibraryService.uploadCharacterImage(db, log, req.params.id, body.image_url, {
             skipStaleMark: true,
@@ -186,6 +221,8 @@ function routes(db, cfg, log, uploadService) {
         if (body.local_path !== undefined) { extraFields.push('local_path = ?'); extraParams.push(body.local_path ?? null); }
         if (body.extra_images !== undefined) { extraFields.push('extra_images = ?'); extraParams.push(body.extra_images ?? null); }
         if (body.ref_image !== undefined) { extraFields.push('ref_image = ?'); extraParams.push(body.ref_image ?? null); }
+        if (body.nsfw_image_url !== undefined) { extraFields.push('nsfw_image_url = ?'); extraParams.push(body.nsfw_image_url ?? null); }
+        if (body.nsfw_local_path !== undefined) { extraFields.push('nsfw_local_path = ?'); extraParams.push(body.nsfw_local_path ?? null); }
         if (extraFields.length > 0) {
           db.prepare(`UPDATE characters SET ${extraFields.join(', ')}, updated_at = ? WHERE id = ?`).run(
             ...extraParams, new Date().toISOString(), Number(req.params.id)
@@ -275,12 +312,51 @@ function routes(db, cfg, log, uploadService) {
         const body = req.body || {};
         const modelName = body.model_name || body.model || undefined;
         const style = body.style || undefined;
+        const variant = String(body.variant || 'sfw').trim().toLowerCase();
+        if (variant === 'nsfw') {
+          const out = await characterLibraryService.generateCharacterNsfwPromptOnly(db, log, cfg, req.params.id, modelName, style);
+          if (!out.ok) {
+            if (out.error === 'character not found') return response.notFound(res, '角色不存在');
+            return response.badRequest(res, out.error);
+          }
+          return response.success(res, {
+            message: 'NSFW 提示词已生成',
+            polished_prompt: out.polished_prompt,
+            polished_prompt_sfw: out.polished_prompt_sfw,
+            polished_prompt_nsfw: out.polished_prompt_nsfw,
+          });
+        }
+        if (variant === 'both') {
+          // 严格顺序：先生成 SFW，再依据角色 nsfw_level 决定是否紧接着生成绑定 NSFW 提示词
+          const sfwOut = await characterLibraryService.generateCharacterPromptOnly(db, log, cfg, req.params.id, modelName, style);
+          if (!sfwOut.ok) {
+            if (sfwOut.error === 'character not found') return response.notFound(res, '角色不存在');
+            return response.badRequest(res, sfwOut.error);
+          }
+          const charRow = db.prepare('SELECT nsfw_level FROM characters WHERE id = ? AND deleted_at IS NULL').get(Number(req.params.id));
+          let polishedPromptNsfw = null;
+          if (characterLibraryService.isCharacterNsfwEligible(charRow)) {
+            const nsfwOut = await characterLibraryService.generateCharacterNsfwPromptOnly(db, log, cfg, req.params.id, modelName, style);
+            if (!nsfwOut.ok) return response.badRequest(res, nsfwOut.error);
+            polishedPromptNsfw = nsfwOut.polished_prompt_nsfw || null;
+          }
+          return response.success(res, {
+            message: '提示词已生成',
+            polished_prompt: sfwOut.polished_prompt,
+            polished_prompt_sfw: sfwOut.polished_prompt_sfw,
+            polished_prompt_nsfw: polishedPromptNsfw,
+          });
+        }
         const out = await characterLibraryService.generateCharacterPromptOnly(db, log, cfg, req.params.id, modelName, style);
         if (!out.ok) {
           if (out.error === 'character not found') return response.notFound(res, '角色不存在');
           return response.badRequest(res, out.error);
         }
-        response.success(res, { message: '提示词已生成', polished_prompt: out.polished_prompt });
+        response.success(res, {
+          message: '提示词已生成',
+          polished_prompt: out.polished_prompt,
+          polished_prompt_sfw: out.polished_prompt_sfw,
+        });
       } catch (err) {
         log.error('characters generate-prompt', { error: err.message });
         response.internalError(res, err.message);

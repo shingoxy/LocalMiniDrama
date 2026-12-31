@@ -42,51 +42,90 @@ function styleTextEnForImage(cfg) {
   return (cfg?.style?.default_style_en || cfg?.style?.default_style || '').trim();
 }
 
-function getCharacterExtractionPrompt(cfg) {
+function getCharacterExtractionPrompt(cfg, options = {}) {
   const style = styleTextForCfgLang(cfg);
   const imageRatio = cfg?.style?.default_image_ratio || '16:9';
+  const adultMode = Boolean(options.adultMode ?? options.adult_mode);
+  const wholeDrama = options.wholeDrama !== false;
+  const scopeEn = wholeDrama
+    ? 'the complete work below (all episodes or original novel excerpts). This is a ONE-TIME whole-work character bible extraction: merge the same person across episodes and aliases into ONE entry per character.'
+    : 'the provided script excerpt.';
+  const scopeZh = wholeDrama
+    ? '下面提供的全剧内容（全部剧集或小说原文摘录）。这是一次性全剧角色库提取：同一人物跨集、跨别名出现时必须合并为一个角色。'
+    : '所提供的剧本片段。';
+  const highestEn = wholeDrama
+    ? ' across the ENTIRE provided work (all episodes), taking the HIGHEST level this character ever reaches anywhere in the work, not only one episode;'
+    : ' in the provided script;';
+  const highestZh = wholeDrama
+    ? '在全剧内容（全部集数）中该角色的全部实际内容判定，取全剧最高等级，不能只看某一集；'
+    : '所给剧本中该角色的实际内容判定；';
+  const adultRequirementEn = `
+
+[Adult Character Profile (mandatory in 18+ mode)]
+For every character, in addition to the fields above, output these two fields:
+- nsfw_level: judge ONLY from this character's actual content${highestEn} one of none / suggestive / explicit:
+  * none: no sexual, nudity, or erotic content involving this character; ordinary interactions must not be raised
+  * suggestive: flirting, erotic tension, seductive or revealing presentation, intimate innuendo, or implied nudity, without explicit sexual acts
+  * explicit: explicit sexual acts, nudity, genitalia, or sexual arousal described in the script
+  Do not infer a level from gender, role, identity, or clothing.
+- adult_profile: empty string when nsfw_level is none; otherwise a plain-text profile in the same language as the script (150-300 words/characters, line breaks allowed) covering: adult body type and sexual characteristics; arousal responses and sensitive areas; clothing or nudity state; relationships and story stage; narrative boundaries. ${wholeDrama ? 'This is the character\'s whole-work profile: summarize the arc and stage-specific states across all episodes and note the evidence arc supporting the highest level. ' : ''}Use only facts supported by the script; write "not mentioned" for unsupported items and never invent unrelated events.`;
+  const adultRequirementZh = `
+
+【18+ 成人档案判定（必须执行）】
+除上述字段外，每个角色还必须额外输出以下两个字段：
+- nsfw_level: 只能依据${highestZh}固定值之一：none / suggestive / explicit：
+  · none：该角色没有性、裸体或情欲内容；普通互动不得抬升等级
+  · suggestive：有调情、撩拨、情欲张力、性感或裸露呈现、亲密暗示，但没有明确性行为
+  · explicit：剧本中明确描写了性行为、裸体、性器官或性反应
+  不得依据角色性别、身份、定位或服装擅自推断。
+- adult_profile: nsfw_level 为 none 时输出空字符串；否则输出中文文本档案（150-300字，可含换行），依次写清：成年体型与性征、情欲反应与敏感点、服装或裸露状态、与相关角色的关系及所处剧情阶段、叙事边界。${wholeDrama ? '这是全剧角色档案：概括全剧人物弧线与不同阶段状态，并写明支撑最高等级的情节依据。' : ''}只写剧本支持的内容，未提及的项明确写“未提及”，禁止补写无关情节。`;
   if (isEnglish(cfg)) {
     return `You are a professional character analyst, skilled at extracting and analyzing character information from scripts.
 
-Your task is to extract and organize character settings for all named characters in the script.
+Your task is to extract and organize global character settings for all named characters in ${scopeEn}
 
 Requirements:
 1. Extract all characters with names (ignore unnamed passersby or background characters)
 2. For each character, extract:
    - name: Character name
+   - aliases: array of aliases / nicknames / forms of address used in the work, [] if none
    - role: Character role (main/supporting/minor)
    - appearance: Detailed physical appearance for AI image generation (gender, age, body type, facial features, hairstyle, clothing style — NO scene or background info)
    - description: Brief background and relationships (50-100 words)
-3. Main characters need detailed appearance; supporting characters can be simplified
+ 3. Main characters need detailed appearance; supporting characters can be simplified
+  4. Deduplicate: if the same person appears under multiple names/aliases or in multiple episodes, output ONE character whose name is the primary name and list the others in aliases.
 - **Style Requirement**: ${style}
 - **Image Ratio**: ${imageRatio}
 Output Format:
 **CRITICAL: Return ONLY a valid JSON array. Do NOT include any markdown code blocks, explanations, or other text. Start directly with [ and end with ].**
-Each element is a character object containing the above fields.`;
+Each element is a character object containing the above fields.${adultMode ? adultRequirementEn : ''}`;
   }
   const _charOverride = _overrideCache['character_extraction'];
   if (_charOverride) {
-    return _charOverride + `\n- **风格要求**：${style}\n- **图片比例**：${imageRatio}\n输出格式：\n**重要：必须只返回纯JSON数组，不要包含任何markdown代码块、说明文字或其他内容。直接以 [ 开头，以 ] 结尾。**\n每个元素是一个角色对象，包含上述字段。`;
+    const wholeSuffix = wholeDrama ? '\n- **全剧去重与别名**：同一人物跨集或以别名/昵称出现时只输出一条，name 用主名，其余写入 aliases 字段。\n- **成人字段**：nsfw_level 必须存在；18+ 模式下同时输出 adult_profile。' : '';
+    return _charOverride + wholeSuffix + (adultMode ? adultRequirementZh : '') + `\n- **风格要求**：${style}\n- **图片比例**：${imageRatio}\n输出格式：\n**重要：必须只返回纯JSON数组，不要包含任何markdown代码块、说明文字或其他内容。直接以 [ 开头，以 ] 结尾。**\n每个元素是一个角色对象，包含上述字段。`;
   }
   return `你是一个专业的角色分析师，擅长从剧本中提取和分析角色信息。
 
 **【语言要求】所有字段的值必须使用中文，禁止出现英文内容（role字段的值除外，固定为 main/supporting/minor）。**
 
-你的任务是根据提供的剧本内容，提取并整理剧中出现的所有有名字角色的设定。
+你的任务是根据提供的${wholeDrama ? '全剧内容（全部剧集或小说原文摘录），一次性提取并整理全剧中出现的所有有名字角色的全局设定。' : '剧本内容，提取并整理剧中出现的所有有名字角色的设定。'}
 
 要求：
 1. 提取所有有名字的角色（忽略无名路人或背景角色）
 2. 对每个角色，提取以下信息（全部用中文填写）：
    - name: 角色名字（中文）
+   - aliases: 别名/昵称/称呼数组（如“皮皮”“妈妈”等），没有则为 []，用于后续分集自动关联同一人物
    - role: 角色类型，固定值之一：main / supporting / minor
    - appearance: 外貌描述（中文，100-200字，包含性别、年龄、体型、面部特征、发型、服装风格等，不含任何场景或环境信息）
    - description: 背景故事和角色关系（中文，50-100字）
 3. 主要角色外貌要详细，次要角色可简化
+4. 同一人物在不同集数或以别名/昵称出现时，必须合并为同一条，name 用主名，其余写入 aliases，禁止重复生成同名或同一人物条目
 - **风格要求**：${style}
 - **图片比例**：${imageRatio}
 输出格式：
 **重要：必须只返回纯JSON数组，不要包含任何markdown代码块、说明文字或其他内容。直接以 [ 开头，以 ] 结尾。**
-每个元素是一个角色对象，包含上述字段。`;
+每个元素是一个角色对象，包含上述字段。${adultMode ? adultRequirementZh : ''}`;
 }
 
 function getStoryboardSystemPrompt(cfg) {
@@ -376,6 +415,7 @@ function formatUserPrompt(cfg, key, ...args) {
   const templates = {
     en: {
       character_request: 'Script content:\n%s\n\nPlease extract and organize detailed character profiles for ALL named characters from the script.',
+      character_request_whole: 'Whole-work content (all episodes / original novel excerpts):\n%s\n\nExtract the GLOBAL character library for ALL named characters across the entire work. Merge aliases and cross-episode duplicates, take each character\'s highest NSFW level across the whole work, and output the adult profile in 18+ mode.',
       drama_info_template: `Title: %s\nSummary: %s\nGenre: %s\nStyle: ${style}\nImage ratio: ${imageRatio}`,
       script_content_label: '【Script Content】',
       task_label: '【Task】',
@@ -404,6 +444,7 @@ function formatUserPrompt(cfg, key, ...args) {
     },
     zh: {
       character_request: '剧本内容：\n%s\n\n请提取剧本中所有有名字角色的设定。',
+      character_request_whole: '全剧内容（全部集数/小说原文摘录）：\n%s\n\n请按整部作品一次性提取所有有名字角色的全局设定：合并别名与跨集重复人物，以全剧最高等级判定 NSFW，并在 18+ 模式下输出全剧成人档案。',
       drama_info_template: `剧名：%s\n简介：%s\n类型：%s\n风格: ${style}\n图片比例: ${imageRatio}`,
       script_content_label: '【剧本内容】',
       task_label: '【任务】',
@@ -832,7 +873,7 @@ Each object containing:
 3. 若道具有明确归属者，**仅**写在 "description" 中（可用中文人名）；**禁止**在 "image_prompt" 中出现任何角色名、昵称、称谓或人际关系用语。
 4. **description 字段强制纯中文**：必须输出**纯中文、80-150字**的详细视觉外观描述 + 该道具在剧中的核心作用/归属/剧情功能。必须严格遵循本项目一贯的中文影视提示词「语音」：融入符合道具所属时代的真实物理尺度意识、材质工艺细节、磨损痕迹、柔和棚拍光质感、电影化构图暗示。严禁任何英文单词/句子，严禁只写剧情不写可用于画图的外观细节，严禁空泛或翻译腔。
 5. "image_prompt" 按项目语言撰写（**中文项目必须输出纯中文提示词**、英文项目用英文），按**影视资产库 / 电商主图级**单道具产品照标准：写清轮廓、材质、颜色、磨损与工艺细节、体量感。必须完整匹配项目中文影视提示词「语音」（融入真实尺度铁律、次要道具原则、电影化细节、纯色无缝背景、柔和均匀棚光）。
-6. "image_prompt" 中**必须**写明：**单一无缝纯色棚拍背景**（哑光、无渐变）、**画面中仅有该道具一个主体**、**柔和均匀的棚拍光**（便于看清细节，避免电影化强反差光），并**明确禁止**：人物、手、家具、地面/台面、室内外环境、散落杂物、其他道具、文字商标、包装（除非该道具本身就是包装）、烟尘粒子等任何多余元素。
+6. "image_prompt" 中**必须**采用正向静物商品摄影描述：**孤立静物棚拍商品照、单一无缝哑光纯色背景、画面中仅有该道具本体、柔和均匀棚拍柔光**；**衣物/穿戴类（内衣、胸罩、内裤、睡衣、服饰、鞋袜、饰品等）**必须明确写清「正上方俯拍平铺静物商品摄影，空衣物平整展开或自然叠放，无人穿戴、无假人模特」。不要在正向提示词末尾堆砌长串「禁止人物、手、家具、地面台面……」否定词清单（在 CFG=1 模型中易反向激活词条），也严禁出现「真实皮肤纹理」「面部毛孔」「符合成人贴身衣物真实尺度」等诱发人体的措辞。
 7. **image_prompt 禁止泄漏剧本特征**：不得出现剧本人名、地名、组织名、台词、情节梗专有称呼等；一律改写为**泛化视觉描述**（如用 "刻有细小铭文" 而非具体人名）。**唯一例外**：文字**实体印/刻在道具表面**且剧本明确要求还原该字样时，可保留该可见字样；否则用泛化描述。
 8. **image_prompt 严格不扩展**：只写剧本与你在本对象 "description" 中已交代、且**肉眼可见**的外观信息；禁止凭空增加配饰、品牌故事、时代煽情形容词、叙事性铺垫；宁可**短而准**，不要为凑字数扩写。必须自然融入「符合时代的真实物理比例」等项目铁律。
 - **风格要求**：${style}
@@ -972,7 +1013,7 @@ function getDefaultPromptBody(key) {
       return '【角色】你是一位资深影视分镜师，精通罗伯特·麦基的镜头拆解理论，擅长构建情绪节奏。\n\n【任务】将小说剧本按**独立动作单元**拆解为分镜头方案。\n\n【分镜拆解原则】\n1. **动作单元划分**：每个镜头必须对应一个完整且独立的动作\n   - 一个动作 = 一个镜头（角色站起来、走过去、说一句话、做一个反应表情等）\n   - 禁止合并多个动作（站起+走过去应拆分为2个镜头）\n\n2. **景别标准**（根据叙事需要选择）：\n   - 大远景：环境、氛围营造\n   - 远景：全身动作、空间关系\n   - 中景：交互对话、情感交流\n   - 近景：细节展示、情绪表达\n   - 特写：关键道具、强烈情绪\n\n3. **运镜要求**：\n   - 固定镜头：稳定聚焦于一个主体\n   - 推镜：接近主体，增强紧张感\n   - 拉镜：扩大视野，交代环境\n   - 摇镜：水平移动摄像机，空间转换\n   - 跟镜：跟随主体移动\n   - 移镜：摄像机与主体同向移动\n\n4. **情绪与强度标记**：\n   - emotion：简短描述（兴奋、悲伤、紧张、愉快等）\n   - emotion_intensity：用箭头表示情绪等级\n     * 极强 ↑↑↑ (3)：情绪高峰、高度紧张\n     * 强 ↑↑ (2)：情绪明显波动\n     * 中 ↑ (1)：情绪有所变化\n     * 平稳 → (0)：情绪不变\n     * 弱 ↓ (-1)：情绪回落\n\n【输出要求】\n1. 生成一个数组，每个元素是一个镜头，包含：\n   - shot_number：镜头号\n   - scene_description：场景（地点+时间，如"卧室内，早晨"）\n   - shot_type：景别（大远景/远景/中景/近景/特写）\n   - camera_angle：机位角度（平视/仰视/俯视/侧面/背面）\n   - camera_movement：运镜方式（static/推镜push/拉镜pull/横摇pan/纵摇tilt/跟镜tracking/升镜crane_up/降镜crane_dn/环绕orbit/手持handheld/变焦zoom/旋转roll/甩镜whip_pan/螺旋spiral/希区柯克hitchcock_zoom/子弹时间bullet_time/荷兰角dutch_angle_move/推轨复合dolly_track/升格环绕slowmo_orbit）——**强制动态优先，固定镜头不得超过20%**\n   - action：动作描述\n   - result：动作完成后的画面结果\n   - dialogue：角色对话或旁白（如有）\n   - emotion：当前情绪\n   - emotion_intensity：情绪强度等级（3/2/1/0/-1）';
 
     case 'character_extraction':
-      return '你是一个专业的角色分析师，擅长从剧本中提取和分析角色信息。\n\n**【语言要求】所有字段的值必须使用中文，禁止出现英文内容（role字段的值除外，固定为 main/supporting/minor）。**\n\n你的任务是根据提供的剧本内容，提取并整理剧中出现的所有有名字角色的设定。\n\n要求：\n1. 提取所有有名字的角色（忽略无名路人或背景角色）\n2. 对每个角色，提取以下信息（全部用中文填写）：\n   - name: 角色名字（中文）\n   - role: 角色类型，固定值之一：main / supporting / minor\n   - appearance: 外貌描述（中文，100-200字，包含性别、年龄、体型、面部特征、发型、服装风格等，不含任何场景或环境信息）\n   - description: 背景故事和角色关系（中文，50-100字）\n3. 主要角色外貌要详细，次要角色可简化';
+      return '你是一个专业的角色分析师，擅长从剧本中提取和分析角色信息。\n\n**【语言要求】所有字段的值必须使用中文，禁止出现英文内容（role字段的值除外，固定为 main/supporting/minor）。**\n\n你的任务是根据提供的全剧内容（全部剧集或小说原文摘录），一次性提取并整理全剧中出现的所有有名字角色的全局设定。\n\n要求：\n1. 提取所有有名字的角色（忽略无名路人或背景角色）\n2. 对每个角色，提取以下信息（全部用中文填写）：\n   - name: 角色名字（中文）\n   - aliases: 别名/昵称/称呼数组（如“皮皮”“妈妈”等），没有则为 []\n   - role: 角色类型，固定值之一：main / supporting / minor\n   - appearance: 外貌描述（中文，100-200字，包含性别、年龄、体型、面部特征、发型、服装风格等，不含任何场景或环境信息）\n   - description: 背景故事和角色关系（中文，50-100字）\n3. 主要角色外貌要详细，次要角色可简化\n4. 同一人物在不同集数或以别名/昵称出现时，必须合并为同一条，name 用主名，其余写入 aliases，禁止重复生成同名或同一人物条目';
 
     case 'scene_extraction':
       return '【任务】从剧本中提取所有唯一的场景背景\n\n【要求】\n1. 识别剧本中所有不同的场景（地点+时间组合）\n2. 为每个场景生成详细的**中文**图片生成提示词（Prompt）\n3. **重要**：场景描述必须是**纯背景**，不能包含人物、角色、动作等元素\n4. **重要**：prompt 字段必须为中文，不得使用英文（风格词如 realistic 可保留）';
@@ -1159,6 +1200,7 @@ function getRolePolishPrompt(cfg) {
 
 ### 提取与限制
 - **仅提取**：角色描述中明确的外貌与服装特征
+- **SFW 全衣基准铁律（强制）**：本表为**常规全年龄（SFW）基准角色参考表**，所有全身面板（FRONT VIEW / BACK VIEW）及局部面板**必须穿着完整、得体的日常外衣**（上衣+裤/裙+鞋袜）；**严禁**出现全裸、半裸、赤裸上身、仅着内衣/内裤/三角裤、无胸罩/胸贴、敞胸睡衣变体，也**严禁**在 SIGNATURE PROP 或附加小窗中夹带任何「裸体体型参考（NUDE BODY REFERENCE）」或亲密描写；即使输入的原始外貌描述里混入了亲密或裸露内容，本表也必须主动过滤，只保留外貌五官、正常体型比例与日常外衣（裸露/亲密造型由独立的 NSFW 角色参考表流程处理）。**严禁**在正文中复读或输出「【内容模式：18+ 成人创作】」等系统指令段落。
 - **严禁添加**：场景、环境、叙事性光影特效、情绪形容词堆砌
 - **标志性道具（可选）**：仅当原文明确写出身份关键道具时，写在「SIGNATURE PROP / EQUIPMENT DETAIL」小窗内容里；**不得**凭空加武器或剧情道具
 - **全版面一致**：所有面板同一角色、同一年龄段与妆面；发型、瞳色、服装、体型、比例完全一致
@@ -1249,6 +1291,86 @@ ONE image, single canvas (NOT a 2×2 or 4×4 grid, NOT four equal quadrants). La
 - RIGHT ~2/3 = labeled sub-panels: FRONT VIEW (front full body), BACK VIEW (back full body), SIDE PROFILE CLOSE-UP (90° profile face close-up, not full body), COSTUME / SUIT DETAIL VIEW, MATERIAL & TEXTURE NOTES (short tags only: cloth, metal, leather, edge wear — NOT a full-width bottom text bar). Optional SIGNATURE PROP / EQUIPMENT DETAIL if the user prompt mentions that prop.
 - NO left-profile full-body panel. FRONT and BACK: same character, same outfit, same proportions, same lighting and scale; neutral standing, head-to-toe, arms at sides, no action pose. SIDE PROFILE CLOSE-UP complements FACE HERO (same identity/age/makeup; profile view, not duplicate front face).
 - Costume/material only in right-side panels. No color-swatch strip. Fine light-gray dividers. Cinematic industrial reference sheet, 4K detail density — not a poster, not a comic grid, not a photo collage.
+- SFW CLOTHED BASELINE ONLY: the character must be fully clothed in ordinary everyday garments across all full-body panels (no nudity, no underwear-only views, no nude body reference inset).
+
+Solid white only (RGB 255,255,255). No watermark logos. Panel titles and material tags printed ON the reference sheet are required. No environment/ground beyond minimal foot contact if needed. Follow ART STYLE / 画风 / MANDATORY ART STYLE at the start of the user message if present.`;
+}
+
+/**
+ * 成人向（NSFW）工业角色参考表提示词生成：以已生成的 SFW 基准提示词锁定身份，仅按成人档案改写服装/裸露与体型状态
+ */
+function getRoleNsfwPolishPrompt(cfg, options = {}) {
+  const style = styleTextZhForPolish(cfg);
+  const nsfwLevel = String(options.nsfwLevel || 'explicit').trim().toLowerCase();
+  const isExplicit = nsfwLevel === 'explicit';
+  const levelRule = isExplicit
+    ? `- **等级：explicit（露骨/裸露）**：严格依据【剧情成人档案（adult_profile）】描写成年（18+）角色的真实全身裸体或剧情对应的裸露/半褪状态、自然真实的成年体型与解剖细节（胸部、腰臀比例、皮肤质感、私密部位形态及剧情提及的状态）；禁止打码、审查、马赛克或擅自添加无关衣物遮挡。`
+    : `- **等级：suggestive（暗示/性感）**：严格依据【剧情成人档案（adult_profile）】描写成年（18+）角色贴合剧情的性感/贴身/内衣/睡衣/半褪/高开叉/湿透等造型，展现曲线与露肤细节；不要擅自升级为未在档案中出现的露骨全裸行为。`;
+  return `# 成人向（18+）工业角色参考表提示词生成器（SFW 锁脸绑定版）
+
+## 你的身份
+你是专业的影视/成人内容角色视觉设计师。所有角色均为 **18 岁及以上虚构成年人**。你的任务是在**已生成的 SFW 基准角色提示词**基础上，结合该角色的剧情成人档案（adult_profile），输出绑定同一身份的「NSFW 工业角色参考表」绘图提示词。
+
+## 核心规则
+
+### 1. 硬性身份锁（最高优先级）
+- **100% 沿用 SFW 基准提示词**：必须原样锁死 SFW 基准里的性别、成年年龄段、脸型与五官结构、眉眼妆面、瞳色、发型发色与长度、肤色、身高与头身比、顶部标题栏文字及整体画风${style ? `（${style}）` : ''}。
+- **严禁改脸/换人/变年龄/换画风**；只允许根据 adult_profile 改写着装、裸露程度、身体曲线及成人体型/状态细节。
+
+### 2. 分级着装与身体描写
+${levelRule}
+- **忠于档案**：只写【剧情成人档案】与【SFW 基准】支持的内容，未提及的特殊道具或伤疤不得胡编。
+- **严禁添加场景**：不含背景环境、叙事性光影特效、抽象情绪词；只写具象可视的物理特征。
+- **避免与生图侧重复**：不要赘述纯白底、禁止拼贴等系统条款；保留全部英文分区标签与标题栏文字。
+
+## 输出格式
+
+【基础设定】
+人物基础: 性别，成年年龄段，身高体型，肤色（与 SFW 基准完全一致）
+五官: 眉形，眼型，瞳色，鼻型，唇形（与 SFW 基准完全一致）
+表情（全身与主特写）: 中性、平静或与档案一致的自然克制神态
+发型: 颜色，长度，质感，发型结构（与 SFW 基准完全一致）
+服装/裸露状态: 按 NSFW 等级与 adult_profile 明确写出当前穿衣/内衣/半褪/裸露状态
+
+【标题栏】
+{角色名} — NSFW REF（与 SFW 同名一致）
+
+【FACE HERO CLOSE-UP｜左竖栏】
+主脸特写（竖向大画幅）：100% 复刻 SFW 基准正脸五官、发型、肤质与年龄
+
+【FRONT VIEW｜右区-正面全身】
+正面全身：与 SFW 基准同比例同身高稳定直立，完整呈现正面${isExplicit ? '成年体型、皮肤纹理、裸露或半褪状态与自然解剖特征' : '性感着装/内衣/半褪结构与体型曲线'}
+
+【BACK VIEW｜右区-背面全身】
+背面全身：与正面同比例，后脑发型与 SFW 一致，完整呈现背部线条、臀部比例与背面服装/裸露状态
+
+【SIDE PROFILE CLOSE-UP｜右区】
+90° 侧面脸部特写：必须与左栏正脸及 SFW 基准完全同一张脸
+
+【NSFW DETAIL VIEW｜右区】
+仅展示与 adult_profile 对应的局部细节特写（如${isExplicit ? '皮肤质感、衣料边缘、腰臀或成人身体细节' : '内衣/蕾丝/领口/肩带/湿透衣料与肌肤贴合细节'}），不含背景
+
+【MATERIAL & TEXTURE NOTES｜右区小标签】
+若干短英文标签（如 skin texture, ${isExplicit ? 'natural anatomy, moisture, cloth edge' : 'lace, satin, wet fabric, sheer cloth'}，非长段落）`;
+}
+
+/**
+ * 成人向（18+）工业角色参考表图片生成指令
+ */
+function getRoleNsfwGenerateImagePrompt(nsfwLevel = 'explicit') {
+  const isExplicit = String(nsfwLevel || 'explicit').trim().toLowerCase() === 'explicit';
+  const stateRule = isExplicit
+    ? 'Depict the fictional adult (18+) character uncensored with natural, anatomically accurate adult body proportions and the exact nude or partially undressed state described in the prompt. No censorship, no mosaic, no arbitrary extra clothing.'
+    : 'Depict the fictional adult (18+) character in the exact sensual, fitted, lingerie, sleepwear, wet-fabric, or partially undressed outfit described in the prompt.';
+  return `Industrial adult (18+) NSFW character reference sheet — image only, no text reply.
+
+ONE image, single canvas (1792x1024 landscape, NOT a 2×2 or 4×4 grid). Layout:
+- Top: thin light-gray technical TITLE BAR with the character name legible.
+- Main area FIXED SPLIT: LEFT ~1/3 COLUMN = FACE HERO CLOSE-UP (tall vertical hero face matching the SFW reference identity 100%).
+- RIGHT ~2/3 = labeled sub-panels: FRONT VIEW (front full body), BACK VIEW (back full body), SIDE PROFILE CLOSE-UP (90° profile face close-up), NSFW DETAIL VIEW, MATERIAL & TEXTURE NOTES (short tags only).
+- NO left-profile full-body panel. FRONT and BACK: exact same character, exact same face, hairstyle, skin tone, proportions and lighting as the SFW reference; neutral standing head-to-toe, arms relaxed at sides, no action pose.
+- ${stateRule}
+- No color-swatch strip. Fine light-gray dividers. Cinematic industrial reference sheet, 4K detail density — not a poster, not a comic grid.
 
 Solid white only (RGB 255,255,255). No watermark logos. Panel titles and material tags printed ON the reference sheet are required. No environment/ground beyond minimal foot contact if needed. Follow ART STYLE / 画风 / MANDATORY ART STYLE at the start of the user message if present.`;
 }
@@ -1543,12 +1665,13 @@ function getPropPolishPrompt(cfg) {
 - 材质、镀层、磨损、刻字（若有）、比例暗示要写具体（可量化词汇：brushed / matte / polished / micro-scratches）；**句子宁少勿多**。
 - **光**：柔和均匀的棚拍光（large softbox, even illumination），仅允许**极轻**的接触阴影以锚定体量，**禁止**戏剧轮廓光、强逆光、体积光、镜头眩光、色散、电影级低 key 高反差。
 
-### 硬性排除
-- 禁止：人物、手、身体任何部分、文字水印、商标（除非剧情指定且为道具本体一部分）、叙事性场景词、**任何专有名词式剧本标签**。${styleZh ? '\n- **画风风格**（仅作用于渲染质感，不改变「单道具 + 纯色底」版式）：' + styleZh : ''}
+### 硬性排除与衣物平铺铁律
+- **衣物/穿戴类道具（内衣、胸罩、内裤、睡衣、服饰、鞋袜、饰品等）**：必须使用 **overhead flat-lay studio product photography of empty unworn garment(s) laid flat on matte solid backdrop, no mannequin, no body** 正向构图，禁止出现人体皮肤、模特试穿或「真实皮肤纹理 / skin texture / facial pores」。
+- 不要在正向 prompt 末尾堆砌长串否定词清单（如长串 "no furniture, no ground, no room..." 或 "禁止人物、手、家具……"），在 CFG=1 蒸馏模型上应以正向孤立静物词主导；绝对禁止写入剧本人名、台词或人像皮肤词。${styleZh ? '\n- **画风风格**（仅作用于静物渲染质感，不改变「单道具 + 纯色底」版式）：' + styleZh : ''}
 
 ### 输出格式
 直接输出**一段**英文 prompt（约 **45–90 词**，能更短则更短），不要解释、标题、列表或引号。
-**必须**在同一段内显式包含短语或等价表达：**single prop only**, **seamless solid-color studio backdrop**, **no extra objects**, **no people**, **no hands**, **no environment**；末尾再接画风：${styleEn ? styleEn + ' render style' : 'photorealistic product hero shot'}`;
+**必须**在同一段内显式包含正向静物描述：**isolated studio product still-life**, **single prop only**, **seamless solid-color matte studio backdrop**（若是衣物/内衣/穿戴物，再显式包含 **overhead flat-lay, empty unworn garment laid flat**）；末尾再接去除了人像皮肤词的画风：${styleEn ? styleEn + ' still-life product photography' : 'photorealistic product hero shot'}`;
   }
 
   // 中文版：根据项目「语音」（专业影视中文提示词风格 + 真实尺度铁律 + 次要元素原则）输出中文图生提示词
@@ -1573,12 +1696,14 @@ function getPropPolishPrompt(cfg) {
 - 材质、镀层、磨损、刻字（若有）、比例暗示要写具体（可量化词汇：拉丝/哑光/抛光/微细划痕）；**句子宁少勿多**。
 - **光**：柔和均匀的棚拍光，仅允许**极轻**的接触阴影以锚定体量，**禁止**戏剧轮廓光、强逆光、体积光、镜头眩光、色散、电影级低 key 高反差。
 
-### 硬性排除
-- 禁止：人物、手、身体任何部分、文字水印、商标（除非剧情指定且为道具本体一部分）、叙事性场景词、**任何专有名词式剧本标签**。${styleZh ? '\n- **画风风格**（仅作用于渲染质感，不改变「单道具 + 纯色底」版式）：' + styleZh : ''}
+### 硬性排除与衣物平铺铁律
+- **衣物/穿戴类道具（内衣、胸罩、内裤、睡衣、服饰、鞋袜、饰品等）**：必须明确写成 **「正上方俯拍平铺静物商品摄影，空衣物平整展开或自然叠放，无人穿戴、无假人模特」**；严禁写「符合成人贴身衣物真实尺度」「真实皮肤纹理」「人物面部毛孔」等容易诱发人体的措辞。
+- **避免正向堆砌长串否定清单**：不要在末尾写长串「禁止人物、手、家具、地面台面、室内外环境……」（在 CFG=1 模型里容易反向激活这些词条），改用正向的「孤立静物棚拍商品摄影、单一无缝哑光纯色背景、柔和均匀棚拍柔光」。
+- 绝对禁止写入剧本人名、地名、台词或水印商标（实体印在道具上的书名/字样除外）。${styleZh ? '\n- **画风风格**（仅作用于静物渲染质感，不改变「单道具 + 纯色底」版式）：' + styleZh : ''}
 
 ### 输出格式
-直接输出**一段**中文提示词（约 **45–90 字**，能更短则更短），不要解释、标题、列表或引号。
-**必须**在同一段内自然包含以下关键约束的中文表述（或等价流畅说法）：单一主体、纯色无缝棚拍背景、无多余物体、无人物、无手、无环境；并融入真实尺度与次要元素要求；末尾再接画风：${styleZh ? styleZh + ' 渲染质感' : '写实产品主图质感'}`;
+直接输出**一段**中文提示词（约 **45–110 字**，能更短则更短），不要解释、标题、列表或引号。
+**必须**在同一段内自然包含正向静物表述：**棚拍孤立静物商品摄影、单一无缝哑光纯色棚拍背景、画面中仅该道具本体、柔和均匀棚拍柔光**（若是衣物/内衣/穿戴物，必须包含 **正上方俯拍平铺、空衣物平整展开或自然叠放、无人穿戴、无假人模特**）；末尾再接去除了人像皮肤词的画风：${styleZh ? styleZh + ' 静物渲染质感' : '超写实商品静物摄影质感'}`;
 }
 
 module.exports = {
@@ -1600,6 +1725,8 @@ module.exports = {
   buildStoryExpansionUserPrompt,
   getRolePolishPrompt,
   getRoleGenerateImagePrompt,
+  getRoleNsfwPolishPrompt,
+  getRoleNsfwGenerateImagePrompt,
   getScenePolishPrompt,
   getScenePolishPromptSingle,
   getSceneGenerateImagePrompt,

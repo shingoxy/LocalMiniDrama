@@ -1,6 +1,7 @@
 import { parseCanvasLayout, resolveNodePosition } from './canvasLayout'
 import { getStoryboardGroupMap, parseWorkflowGroups } from './canvasWorkflow'
 import { assetImageUrl, storyboardImageUrl, storyboardVideoUrl, audioUrl } from './mediaUrl'
+import { resolveEpisodeScriptText } from './episodeScriptText'
 import {
   dramaUsesFirstLastFrame,
   imageRecordUrl,
@@ -179,7 +180,7 @@ function buildEpisodePipeline(episode, savedLayout, startY, options = {}) {
     position: resolveNodePosition(savedLayout, scriptId, { x: PIPELINE_X - SCRIPT_OFFSET_X, y: startY }),
     data: {
       episode,
-      summary: truncate(episode.script_content, 96) || '',
+      summary: truncate(resolveEpisodeScriptText(episode), 96) || '',
     },
   }))
   nodes.push(makeNode({

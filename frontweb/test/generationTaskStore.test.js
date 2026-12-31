@@ -162,6 +162,7 @@ function pipelinePoll(h) {
     resolvePollMeta: (meta) => meta,
     pipelineAbortRequested: { value: false },
     pipelinePaused: { value: false },
+    trackTimeout: (fn, delay) => h.scope.setTimeout(fn, delay),
   })
   return vm.runInNewContext(`${pauseSource}\npollTaskWithPause`, h.scope)
 }

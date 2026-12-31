@@ -8,6 +8,21 @@ const storageLayout = require('./storageLayout');
 const localImages = require('./localImageService');
 const { aspectRatioToSize } = require('./imageService');
 
+const PORTRAIT_STYLE_TOKEN_RE = /\b(?:real\s+skin\s+texture|skin\s+texture|visible\s+skin\s+pores|skin\s+pores|facial\s+pores|portrait\s+photography)\b|真实皮肤纹理|皮肤纹理|人物面部毛孔清晰可见|面部毛孔清晰可见|面部毛孔|人像摄影/gi;
+
+/** 剔除道具静物图中会诱发人体/皮肤先验的人像画风词，保留写实与摄影质感词 */
+function stripPortraitStyleTokens(styleText) {
+  const raw = (styleText || '').toString();
+  if (!raw.trim()) return '';
+  return raw
+    .split(/[,，、;；]/)
+    .map((part) => part.replace(PORTRAIT_STYLE_TOKEN_RE, '').trim())
+    .filter(Boolean)
+    .join(', ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function appendPrompt(base, extra) {
   const add = (extra || '').toString().trim();
   if (!add) return (base || '').toString().trim();
@@ -48,6 +63,7 @@ async function processPropImageGeneration(db, log, taskId, propId, opts) {
   if (!styleOverride) {
     style = appendPrompt(style, cfg?.style?.default_prop_style || '');
   }
+  style = stripPortraitStyleTokens(style);
   // 优先用项目 aspect_ratio 推导尺寸；兜底 1920x1920（满足 ≥3,686,400 像素要求）
   let imageSize = null;
   if (prop.drama_id) {
@@ -167,6 +183,7 @@ function generatePropImage(db, log, propId, opts) {
     let style = override || cfg?.style?.default_style_en || cfg?.style?.default_style || '';
     const projectStyle = styleFieldsFromDramaRow(drama);
     if (!override && !projectStyle.zh && !projectStyle.en && (!projectStyle.legacy || projectStyle.legacy === 'custom')) style = appendPrompt(style, cfg?.style?.default_prop_style);
+    style = stripPortraitStyleTokens(style);
     return imageClient.createAndGenerateImage(db, log, {
       ...target, prompt: appendPrompt(prop.prompt, style), image_model_key: prepared.selection.key,
       user_negative_prompt: prop.negative_prompt,
@@ -183,6 +200,7 @@ function generatePropImage(db, log, propId, opts) {
 }
 
 module.exports = {
+  stripPortraitStyleTokens,
   generatePropImage,
   processPropImageGeneration,
 };

@@ -36,6 +36,7 @@ import { Handle, Position } from '@vue-flow/core'
 import { useCanvasContext } from '@/composables/useCanvasContext'
 import CanvasScriptPanel from './CanvasScriptPanel.vue'
 import CanvasNodeStatusOverlay from './CanvasNodeStatusOverlay.vue'
+import { resolveEpisodeScriptText } from '@/utils/episodeScriptText'
 
 const props = defineProps({
   id: { type: String, required: true },
@@ -45,7 +46,7 @@ const props = defineProps({
 const ctx = useCanvasContext()
 const showPanel = computed(() => ctx?.focusedNodeId?.value === props.id)
 
-const hasScript = computed(() => !!(props.data.episode?.script_content || '').trim())
+const hasScript = computed(() => !!resolveEpisodeScriptText(props.data.episode))
 const previewText = computed(() => {
   if (props.data.summary) return props.data.summary
   return hasScript.value ? '（剧本已填写）' : '暂无剧本，点击编辑'

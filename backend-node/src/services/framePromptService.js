@@ -445,6 +445,7 @@ async function generateSingleFrame(db, log, cfg, sb, scene, characterNames, mode
     aiResponse = await aiClient.generateText(db, log, 'text', userPrompt, systemPrompt, {
       model: model || undefined,
       max_tokens: 2400,
+      dramaId: sanitizeOpts.dramaId,
     });
   } catch (err) {
     log.warn('Frame prompt AI failed, using fallback', { error: err.message });
@@ -489,11 +490,13 @@ async function processFramePromptGeneration(db, log, taskId, storyboardId, frame
   }
 
   // 通过 storyboard → episode → drama 链路读取项目 style 和 aspect_ratio
+  let dramaId = null;
   try {
     const epRow = db.prepare(
       'SELECT drama_id FROM episodes WHERE id = (SELECT episode_id FROM storyboards WHERE id = ? AND deleted_at IS NULL) AND deleted_at IS NULL'
     ).get(Number(storyboardId));
     if (epRow && epRow.drama_id) {
+      dramaId = epRow.drama_id;
       const dramaRow = db.prepare('SELECT style, metadata FROM dramas WHERE id = ? AND deleted_at IS NULL').get(epRow.drama_id);
       if (dramaRow) {
         const { mergeCfgStyleWithDrama } = require('../utils/dramaStyleMerge');
@@ -513,7 +516,7 @@ async function processFramePromptGeneration(db, log, taskId, storyboardId, frame
   const scene = loadScene(db, sb.scene_id);
   const characterNames = loadStoryboardCharacterNames(db, storyboardId);
   const allDramaNames = loadDramaCharacterNamesForStoryboard(db, storyboardId);
-  const sanitizeOpts = { allDramaNames };
+  const sanitizeOpts = { allDramaNames, dramaId };
 
   // 强调试日志：确认角色视觉锚点是否成功加载（用于排查“黑发扎马尾”等脑补问题）
   log.info('[帧提示词] 角色视觉锚点加载结果', {
@@ -674,6 +677,7 @@ async function regenerateLayoutDescription(db, log, storyboardId) {
   const raw = await aiClient.generateText(db, log, 'text', userPrompt, systemPrompt, {
     max_tokens: 300,
     temperature: 0.35,
+    dramaId: db.prepare('SELECT drama_id FROM episodes WHERE id = ? AND deleted_at IS NULL').get(sb.episode_id)?.drama_id ?? null,
   });
 
   let newLayout = (raw || '').trim()

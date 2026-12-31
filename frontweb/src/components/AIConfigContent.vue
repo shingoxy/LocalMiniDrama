@@ -69,7 +69,7 @@
           <p class="default-tip">每种服务类型仅有一个默认配置：文本用于生成故事；文本生成图片用于角色/场景/道具图；分镜图片生成用于分镜图（支持参考图）；视频用于生成视频；语音合成 TTS 用于分镜配音；即梦2角色认证用于创作页 SD2 认证（网关 Token）；SD2 资产库用于官方 ModelArk 私有资产（在未配置即梦2角色认证时供 SD2 认证使用）。</p>
           <div v-if="googleProxyStatus" class="google-proxy-bar">
             <div class="google-proxy-bar-left">
-              <span class="google-proxy-bar-label">Google 访问代理约束：</span>
+              <span class="google-proxy-bar-label">Google / Grok (xAI) 访问代理约束：</span>
               <el-tag v-if="googleProxyStatus.enabled && googleProxyStatus.is_configured" type="success" size="small">
                 已启用 {{ googleProxyStatus.protocol }}://{{ googleProxyStatus.host }}:{{ googleProxyStatus.port }}{{ googleProxyStatus.username ? '（已配账密）' : '' }}
               </el-tag>
@@ -82,7 +82,7 @@
               <el-tag v-else type="info" size="small">已关闭（直连）</el-tag>
             </div>
             <el-button link type="primary" size="small" @click="activeTab = 'googleProxy'">
-              {{ googleProxyStatus.is_configured ? '修改 Google 代理' : '去配置 Google 代理' }}
+              {{ googleProxyStatus.is_configured ? '修改代理' : '去配置代理' }}
             </el-button>
           </div>
           <el-table
@@ -133,7 +133,7 @@
           </el-table>
         </div>
       </el-tab-pane>
-      <el-tab-pane label="Google 代理" name="googleProxy">
+      <el-tab-pane label="Google / Grok 代理" name="googleProxy">
         <div class="tab-content">
           <GoogleProxySettings @updated="onGoogleProxyUpdated" />
         </div>
@@ -225,6 +225,49 @@
           <Sd2AssetManagement :configs="list" @saved="loadList" />
         </div>
       </el-tab-pane>
+      <el-tab-pane label="内容设置" name="contentMode">
+        <div class="tab-content generation-settings">
+          <div class="gs-section-title">🔞 内容模式（全局默认）</div>
+          <p class="gs-desc">决定「继承全局默认」的项目使用哪种 AI 创作口径。每个项目可以在新建或编辑时选择「继承全局默认」「标准」或「18+」单独覆盖。</p>
+          <div class="gs-row">
+            <span class="gs-label">全局默认模式</span>
+            <el-switch
+              v-model="contentModeAdult"
+              active-text="18+ 成人"
+              inactive-text="标准模式"
+              active-color="#dc2626"
+            />
+          </div>
+          <p class="gs-desc" style="margin-top: 10px">
+            当前默认：<strong>{{ contentModeAdult ? '18+ 成人创作' : '标准模式' }}</strong>。
+            这里只保存全局默认值；选择「继承」的项目会跟随该值，单独设为标准或 18+ 的项目不受影响。
+          </p>
+          <div style="margin-top: 14px">
+            <el-button
+              type="primary"
+              size="small"
+              :loading="contentModeSaving"
+              @click="saveContentModeSettings"
+            >保存</el-button>
+          </div>
+          <el-alert
+            v-if="contentModeSaved"
+            type="success"
+            title="已保存"
+            :closable="false"
+            show-icon
+            style="margin-top: 12px; width: fit-content"
+          />
+          <div class="gs-tip-box">
+            <div class="gs-tip-title">📌 生效范围</div>
+            <ul class="gs-tip-list">
+              <li>18+ 模式会在创作类 AI 调用中追加成人内容创作指引；标准模式不追加以此开关为准的成人指引。</li>
+              <li>项目级设置优先于全局默认；项目未设置或值非法时按标准模式兜底。</li>
+              <li>只改变内容口径，不改动剧情结构、输出格式、字数要求或 JSON 约束。</li>
+            </ul>
+          </div>
+        </div>
+      </el-tab-pane>
     </el-tabs>
 
     <!-- 添加/编辑 -->
@@ -243,12 +286,12 @@
           <el-descriptions-item label="厂商">{{ form.provider }}</el-descriptions-item>
         </el-descriptions>
         <el-form ref="formRef" :model="form" label-width="100px">
-          <el-form-item prop="api_key" :rules="[{ required: true, message: '请输入 API Key', trigger: 'blur' }]">
+          <el-form-item prop="api_key" :rules="[{ required: !(editingId && form.has_api_key), message: '请输入 API Key', trigger: 'blur' }]">
             <template #label><span class="form-label-tip">API Key</span></template>
             <el-input
               v-model="form.api_key"
               type="password"
-              :placeholder="form.provider === 'jimeng_ai_api' ? '即梦 Session，多个用英文逗号分隔' : '输入你的 API 密钥'"
+              :placeholder="editingId && form.has_api_key ? '已配置，留空保持不变' : (form.provider === 'jimeng_ai_api' ? '即梦 Session，多个用英文逗号分隔' : '输入你的 API 密钥')"
               show-password
             />
           </el-form-item>
@@ -582,7 +625,7 @@ input_reference = (图片文件，可选)</pre>
           <el-input
             v-model="form.api_key"
             type="password"
-            :placeholder="form.service_type === 'jimeng2_character_auth' ? 'Bearer Token' : (form.provider === 'jimeng_ai_api' ? '即梦 Session，多个用英文逗号分隔' : 'API 密钥')"
+            :placeholder="editingId && form.has_api_key ? '已配置，留空保持不变' : (form.service_type === 'jimeng2_character_auth' ? 'Bearer Token' : (form.provider === 'jimeng_ai_api' ? '即梦 Session，多个用英文逗号分隔' : 'API 密钥'))"
             show-password
           />
         </el-form-item>
@@ -617,7 +660,7 @@ input_reference = (图片文件，可选)</pre>
               v-model="form.kling_access_key"
               type="password"
               show-password
-              placeholder="可灵开放平台 AccessKey（与 SecretKey 成对，可不填上方 API Key）"
+              :placeholder="editingId && form.has_kling_access_key ? '已配置，留空保持不变' : '可灵开放平台 AccessKey（与 SecretKey 成对，可不填上方 API Key）'"
               autocomplete="off"
             />
             <p class="field-tip">
@@ -635,7 +678,7 @@ input_reference = (图片文件，可选)</pre>
               v-model="form.kling_secret_key"
               type="password"
               show-password
-              placeholder="可灵开放平台 SecretKey"
+              :placeholder="editingId && form.has_kling_secret_key ? '已配置，留空保持不变' : '可灵开放平台 SecretKey'"
               autocomplete="off"
             />
             <el-checkbox v-model="form.kling_secret_key_base64" style="margin-top: 8px; display: block">
@@ -1183,7 +1226,7 @@ import { ref, computed, onMounted, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, MagicStick, QuestionFilled, Download, Upload, Delete, ChatDotRound, Picture, Film, VideoCamera, Key, Microphone, Folder } from '@element-plus/icons-vue'
 import { aiAPI } from '@/api/ai'
-import { generationSettingsAPI, googleProxyAPI } from '@/api/prompts'
+import { generationSettingsAPI, googleProxyAPI, contentModeAPI } from '@/api/prompts'
 import GoogleProxySettings from '@/components/GoogleProxySettings.vue'
 import PromptEditor from '@/components/PromptEditor.vue'
 import SceneModelMap from '@/components/SceneModelMap.vue'
@@ -1250,6 +1293,33 @@ async function saveGenerationSettings() {
     genSettingSaving.value = false
   }
 }
+
+// ---- 内容模式（全局默认） ----
+const contentModeAdult = ref(false)
+const contentModeSaving = ref(false)
+const contentModeSaved = ref(false)
+
+async function loadContentModeSettings() {
+  try {
+    const res = await contentModeAPI.get()
+    contentModeAdult.value = res?.default_mode === 'adult'
+  } catch (_) {}
+}
+
+async function saveContentModeSettings() {
+  contentModeSaving.value = true
+  contentModeSaved.value = false
+  try {
+    const res = await contentModeAPI.update({ default_mode: contentModeAdult.value ? 'adult' : 'standard' })
+    contentModeAdult.value = res?.default_mode === 'adult'
+    contentModeSaved.value = true
+    setTimeout(() => { contentModeSaved.value = false }, 2000)
+  } catch (e) {
+    ElMessage.error('保存失败：' + (e?.message || ''))
+  } finally {
+    contentModeSaving.value = false
+  }
+}
 const loading = ref(false)
 const list = ref([])
 const selectedRows = ref([])
@@ -1275,6 +1345,7 @@ const form = ref({
   api_protocol: '',
   base_url: '',
   api_key: '',
+  has_api_key: false,
   endpoint: '',
   query_endpoint: '',
   modelText: '',
@@ -1287,6 +1358,7 @@ const form = ref({
   // 可灵 Omni 官方 AK/SK（存 settings，后端生成 JWT）
   kling_access_key: '',
   kling_secret_key: '',
+  has_kling_secret_key: false,
   kling_secret_key_base64: false,
   // TTS 专属字段
   voice_id: '',
@@ -1443,6 +1515,7 @@ const rules = computed(() => ({
   api_key: [
     {
       validator: (_rule, v, cb) => {
+        if (editingId.value && form.value.has_api_key) return cb()
         const st = form.value.service_type
         if (st === 'jimeng2_character_auth') {
           if (v != null && String(v).trim()) return cb()
@@ -1451,7 +1524,9 @@ const rules = computed(() => ({
         const proto = form.value.api_protocol
         const ak = (form.value.kling_access_key || '').trim()
         const sk = (form.value.kling_secret_key || '').trim()
-        if (st === 'video' && proto === 'kling_omni' && ak && sk) return cb()
+        const hasAk = !!ak || (editingId.value && form.value.has_kling_access_key)
+        const hasSk = !!sk || (editingId.value && form.value.has_kling_secret_key)
+        if (st === 'video' && proto === 'kling_omni' && hasAk && hasSk) return cb()
         if (v != null && String(v).trim()) return cb()
         cb(new Error('请输入 API Key，或使用官方 AccessKey + SecretKey（可不填 API Key）'))
       },
@@ -1958,6 +2033,7 @@ function resetForm() {
     api_protocol: '',
     base_url: '',
     api_key: '',
+    has_api_key: false,
     endpoint: '',
     query_endpoint: '',
     modelText: '',
@@ -1970,7 +2046,9 @@ function resetForm() {
     voice_id: '',
     group_id: '',
     kling_access_key: '',
+    has_kling_access_key: false,
     kling_secret_key: '',
+    has_kling_secret_key: false,
     kling_secret_key_base64: false,
   }
   formRef.value?.resetFields?.()
@@ -2003,8 +2081,8 @@ async function openEdit(row) {
         group_id = s.group_id || group_id
       }
       if (row.service_type === 'video' && row.api_protocol === 'kling_omni') {
-        kling_access_key = s.kling_access_key || ''
-        kling_secret_key = s.kling_secret_key || ''
+        kling_access_key = ''
+        kling_secret_key = ''
         kling_secret_key_base64 = !!s.kling_secret_key_base64
       }
     } catch (_) {}
@@ -2015,7 +2093,8 @@ async function openEdit(row) {
     provider: row.provider,
     api_protocol: row.api_protocol || '',
     base_url: row.base_url,
-    api_key: row.api_key,
+    api_key: '',
+    has_api_key: !!row.has_api_key,
     endpoint: row.endpoint || '',
     query_endpoint: row.query_endpoint || '',
     modelText: modelList.join('\n'),
@@ -2027,8 +2106,10 @@ async function openEdit(row) {
     is_default: !!row.is_default,
     voice_id,
     group_id,
-    kling_access_key,
-    kling_secret_key,
+    kling_access_key: '',
+    has_kling_access_key: !!row.has_kling_access_key,
+    kling_secret_key: '',
+    has_kling_secret_key: !!row.has_kling_secret_key,
     kling_secret_key_base64,
   }
   dialogVisible.value = true
@@ -2063,12 +2144,13 @@ async function submit() {
         }
       }
       if ((form.value.kling_access_key || '').trim()) baseS.kling_access_key = form.value.kling_access_key.trim()
-      else delete baseS.kling_access_key
+      else if (!(editingId.value && form.value.has_kling_access_key)) delete baseS.kling_access_key
       if ((form.value.kling_secret_key || '').trim()) baseS.kling_secret_key = form.value.kling_secret_key.trim()
-      else delete baseS.kling_secret_key
+      else if (!(editingId.value && form.value.has_kling_secret_key && ((form.value.kling_access_key || '').trim() || form.value.has_kling_access_key))) delete baseS.kling_secret_key
       if (form.value.kling_secret_key_base64) baseS.kling_secret_key_base64 = true
       else delete baseS.kling_secret_key_base64
-      settings = Object.keys(baseS).length ? JSON.stringify(baseS) : null
+      const keepEmptySettingsObj = !!(editingId.value && (form.value.has_kling_access_key || form.value.has_kling_secret_key))
+      settings = Object.keys(baseS).length || keepEmptySettingsObj ? JSON.stringify(baseS) : null
     } else if (isDeepSeekOfficialForm.value) {
       const prev = editingId.value ? list.value.find((r) => r.id === editingId.value) : null
       const baseS = parseSettings(prev?.settings)
@@ -2092,7 +2174,7 @@ async function submit() {
       provider: form.value.provider,
       api_protocol: form.value.api_protocol || '',
       base_url: form.value.base_url,
-      api_key: form.value.api_key,
+      ...(editingId.value && !(form.value.api_key || '').trim() ? {} : { api_key: form.value.api_key }),
       endpoint: form.value.endpoint || '',
       query_endpoint: form.value.query_endpoint || '',
       model: modelList,
@@ -2144,7 +2226,8 @@ function onJimeng2AssetsDialogClosed() {
 }
 
 async function fetchJimeng2MaterialAssets(firstPage) {
-  if (!form.value.base_url?.trim() || !form.value.api_key?.trim()) {
+  const hasSavedKey = !!(editingId.value && form.value.has_api_key)
+  if (!form.value.base_url?.trim() || (!(form.value.api_key || '').trim() && !hasSavedKey)) {
     ElMessage.warning('请先填写网关 URL 与 Token')
     return
   }
@@ -2157,8 +2240,9 @@ async function fetchJimeng2MaterialAssets(firstPage) {
   jimeng2AssetsLoading.value = true
   try {
     const data = await aiAPI.listJimeng2MaterialAssets({
+      config_id: editingId.value || undefined,
       base_url: form.value.base_url.trim(),
-      api_key: form.value.api_key,
+      api_key: (form.value.api_key || '').trim() || undefined,
       limit: 20,
       cursor: firstPage ? undefined : jimeng2AssetsNextCursor.value || undefined,
     })
@@ -2447,6 +2531,7 @@ onMounted(() => {
   loadList()
   loadGenerationSettings()
   loadGoogleProxyStatus()
+  loadContentModeSettings()
 })
 </script>
 

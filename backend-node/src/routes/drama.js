@@ -3,6 +3,7 @@ const propService = require('../services/propService');
 const response = require('../response');
 const dramaExportService = require('../services/dramaExportService');
 const dramaImportService = require('../services/dramaImportService');
+const contentModeService = require('../services/contentModeService');
 
 function createDrama(db, log) {
   return (req, res) => {
@@ -67,6 +68,22 @@ function deleteDrama(db, log) {
   };
 }
 
+function updateDramaContentMode(db, log) {
+  return (req, res) => {
+    try {
+      const body = req.body || {};
+      const mode = body.adult_mode ?? body.mode;
+      const result = contentModeService.updateDramaContentMode(db, log, req.params.id, mode);
+      if (!result) return response.notFound(res, '剧本不存在');
+      response.success(res, result);
+    } catch (err) {
+      if (err.code === 'BAD_REQUEST') return response.badRequest(res, err.message);
+      log.error('Update drama content mode failed', { error: err.message });
+      response.internalError(res, err.message || '更新内容模式失败');
+    }
+  };
+}
+
 function getDramaStats(db, log) {
   return (req, res) => {
     try {
@@ -99,9 +116,15 @@ function saveCharacters(db, log) {
   return (req, res) => {
     const body = req.body || {};
     if (!Array.isArray(body.characters)) return response.badRequest(res, 'characters 必填且为数组');
-    const ok = dramaService.saveCharacters(db, log, req.params.id, body);
-    if (!ok) return response.notFound(res, '剧本或章节不存在');
-    response.success(res, { message: '保存成功' });
+    try {
+      const ok = dramaService.saveCharacters(db, log, req.params.id, body);
+      if (!ok) return response.notFound(res, '剧本或章节不存在');
+      response.success(res, { message: '保存成功' });
+    } catch (err) {
+      if (err.statusCode === 400) return response.badRequest(res, err.message);
+      log.error('Save characters failed', { error: err.message });
+      response.internalError(res, err.message || '保存失败');
+    }
   };
 }
 
@@ -185,11 +208,14 @@ function exportDrama(db, cfg, log) {
 
 function importDrama(db, cfg, log) {
   return (req, res) => {
+    const fs = require('fs');
+    const tempFilePath = req.file?.path || null;
     try {
-      if (!req.file || !req.file.buffer) {
+      const zipInput = tempFilePath || req.file?.buffer;
+      if (!zipInput) {
         return response.badRequest(res, '请上传 ZIP 文件');
       }
-      const result = dramaImportService.importDrama(db, cfg, log, req.file.buffer);
+      const result = dramaImportService.importDrama(db, cfg, log, zipInput);
       response.created(res, result);
     } catch (err) {
       log.error('Import drama failed', { error: err.message });
@@ -197,6 +223,10 @@ function importDrama(db, cfg, log) {
         return response.badRequest(res, err.message);
       }
       response.internalError(res, err.message || '导入失败');
+    } finally {
+      if (tempFilePath) {
+        try { fs.unlinkSync(tempFilePath); } catch (_) {}
+      }
     }
   };
 }
@@ -285,6 +315,7 @@ module.exports = function dramaRoutes(db, cfg, log) {
     getDrama: getDrama(db, cfg),
     listDramas: listDramas(db, log),
     updateDrama: updateDrama(db, log),
+    updateDramaContentMode: updateDramaContentMode(db, log),
     deleteDrama: deleteDrama(db, log),
     getDramaStats: getDramaStats(db, log),
     saveOutline: saveOutline(db, log),

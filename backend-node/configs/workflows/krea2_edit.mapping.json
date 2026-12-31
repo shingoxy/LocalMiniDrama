@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "key": "krea2_edit",
+  "model_key": "local:krea2",
+  "mode": "edit",
+  "max_references": 6,
+  "size_multiple": 32,
+  "reference_style": "krea_guider",
+  "reference_node": "5",
+  "reference_input_prefix": "references.reference_",
+  "first_reference_canvas": false,
+  "model_node": "1",
+  "model_consumers": [
+    "5",
+    "11"
+  ],
+  "fields": {
+    "prompt": {
+      "node": "5",
+      "input": "prompt"
+    },
+    "negative_prompt": null,
+    "seed": {
+      "node": "9",
+      "input": "noise_seed"
+    },
+    "width": {
+      "node": "4",
+      "input": "width"
+    },
+    "height": {
+      "node": "4",
+      "input": "height"
+    },
+    "output": {
+      "node": "8",
+      "input": "filename_prefix"
+    }
+  },
+  "notes": "Krea 2 (Moody v3 FP8) multi-reference graph via FL_KreaReference + FL_KreaReferenceGuider (average blend, influence 0.75) + SamplerCustomAdvanced. 8 steps / euler / simple. No default LoRA."
+}

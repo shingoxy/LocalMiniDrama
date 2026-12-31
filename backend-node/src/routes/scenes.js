@@ -56,7 +56,10 @@ function routes(db, log, cfg) {
     update: (req, res) => {
       try {
         const out = sceneService.updateScene(db, log, req.params.scene_id, req.body || {});
-        if (!out.ok) return response.notFound(res, '场景不存在');
+        if (!out.ok) {
+          if (out.statusCode === 400) return response.badRequest(res, out.error);
+          return response.notFound(res, '场景不存在');
+        }
         response.success(res, { message: '保存成功' });
       } catch (err) {
         log.error('scenes update', { error: err.message });
@@ -91,6 +94,7 @@ function routes(db, log, cfg) {
         const scene = sceneService.createScene(db, log, dramaId, body);
         response.created(res, scene);
       } catch (err) {
+        if (err.statusCode === 400) return response.badRequest(res, err.message);
         log.error('scenes create', { error: err.message });
         response.internalError(res, err.message);
       }

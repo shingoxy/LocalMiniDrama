@@ -9,6 +9,7 @@ const models = require('../src/services/videoModelSelection');
 const costs = require('../src/services/costEngine');
 const hybrid = require('../src/services/hybridVideoService');
 const comfy = require('../src/services/comfyVideoProvider');
+const tela = require('../src/services/telaVideoProvider');
 const h3 = require('../src/services/videoPromptAdapters/minimaxH3');
 const log = { info(){},warn(){},error(){},debug(){} };
 function migrate(db) {
@@ -58,8 +59,20 @@ test('batch selection is atomic and disabled explicit config never falls back',t
   db.prepare('UPDATE ai_service_configs SET is_active=0 WHERE id=1').run();
   assert.throws(()=>hybrid.prepare(db,{storyboard_id:1}),/停用|未配置/);
 });
+test('unset video selection defaults to local Tela H3 and keeps ComfyUI H3 selectable',t=>{
+  const {db,cloud}=fixture(t);
+  assert.equal(models.resolve(db,{storyboard_id:1}).key,'local:tela-minimax-h3');
+  assert.equal(models.resolve(db,{storyboard_id:1}).provider,'local_tela');
+  assert.equal(models.resolve(db,{local_draft:true}).key,'local:tela-minimax-h3');
+  assert.equal(models.catalog(db).filter(m=>m.local).map(m=>m.key).join(','),'local:tela-minimax-h3,local:minimax-h3');
+  models.select(db,{scope:'shots',shot_ids:[2],key:models.LOCAL_COMFY.key});
+  assert.equal(hybrid.prepare(db,{storyboard_id:2}).selection.provider,'local_comfyui');
+  models.select(db,{scope:'shots',shot_ids:[3],key:cloud.key});
+  assert.equal(hybrid.prepare(db,{storyboard_id:3}).selection.key,cloud.key);
+});
 test('cloud requires explicit quote confirmation; consumed quotes cannot be replayed',async t=>{
-  const {db}=fixture(t);const body={storyboard_id:1,resolution:'720p'};
+  const {db,cloud}=fixture(t);const body={storyboard_id:1,resolution:'720p'};
+  models.select(db,{scope:'shots',shot_ids:[1],key:cloud.key});
   await assert.rejects(hybrid.prepareSubmission(db,body),/确认/);
   const quote=hybrid.quote(db,{requests:[body]});
   assert.equal(quote.incomplete,true);
@@ -68,7 +81,8 @@ test('cloud requires explicit quote confirmation; consumed quotes cannot be repl
   await assert.rejects(hybrid.prepareSubmission(db,{...body,quote_token:quote.token,cloud_confirmed:true}),/已提交/);
 });
 test('quotes are invalidated by duration, resolution, selection or price changes',async t=>{
-  const {db}=fixture(t);const body={storyboard_id:1,resolution:'720p'};
+  const {db,cloud}=fixture(t);const body={storyboard_id:1,resolution:'720p'};
+  models.select(db,{scope:'shots',shot_ids:[1],key:cloud.key});
   const q=hybrid.quote(db,{requests:[body]});
   await assert.rejects(hybrid.prepareSubmission(db,{...body,resolution:'1080p',quote_token:q.token,cloud_confirmed:true}),/变化/);
   costs.saveSettings(db,{retry_multiplier:1.5});
@@ -77,6 +91,7 @@ test('quotes are invalidated by duration, resolution, selection or price changes
 test('hybrid forecast separates fixed allocation, variable API and retry budget',t=>{
   const {db,cloud}=fixture(t);
   models.select(db,{scope:'shots',shot_ids:[1,2],key:models.LOCAL.key});
+  models.select(db,{scope:'shots',shot_ids:[3],key:cloud.key});
   costs.savePrices(db,[{provider:cloud.provider,model:cloud.model,price:0.6,billing_type:'per_second',currency:'CNY',resolution:'*',effective_date:'2026-01-01'}]);
   costs.saveSettings(db,{retry_multiplier:1.5,expected_episodes_per_month:20,subscriptions:[{name:'Agent',monthly_fee:500,enabled:true,included_quota:null,overage_price:null}]});
   const r=hybrid.forecast(db,{episode_id:1}).report;
@@ -85,13 +100,16 @@ test('hybrid forecast separates fixed allocation, variable API and retry budget'
   assert.match(r.warnings[0],/不能视为无限/);
   assert.equal(hybrid.forecast(db,{episode_id:1,episodes:30}).report.totals.CNY.base_total,840);
 });
-test('local time uses measured generation speed; electricity remains unknown without history',t=>{
+test('local time uses measured generation speed per provider; electricity remains unknown without history',t=>{
   const {db}=fixture(t);
   const s=costs.saveSettings(db,{electricity:{enabled:true,power_w:300,price_per_kwh:1}});
   assert.equal(costs.estimateShot(db,models.LOCAL,5,null,s).electricity_cost,null);
-  db.prepare("INSERT INTO video_generations(provider,model,status,output_duration,elapsed_seconds,generation_elapsed_seconds) VALUES('local_comfyui','minimax-h3','completed',5,900,420)").run();
-  const r=costs.estimateShot(db,models.LOCAL,5,null,s);
+  db.prepare("INSERT INTO video_generations(provider,model,status,output_duration,elapsed_seconds,generation_elapsed_seconds) VALUES('local_comfyui','minimax-h3','completed',5,900,900)").run();
+  assert.equal(costs.estimateShot(db,models.LOCAL_TELA,5,null,s).estimated_compute_seconds,null);
+  db.prepare("INSERT INTO video_generations(provider,model,status,output_duration,elapsed_seconds,generation_elapsed_seconds) VALUES('local_tela','tela-minimax-h3','completed',5,500,420)").run();
+  const r=costs.estimateShot(db,models.LOCAL_TELA,5,null,s);
   assert.equal(r.api_cost,0);assert.equal(r.estimated_compute_seconds,420);assert.ok(Math.abs(r.electricity_cost-0.035)<1e-9);
+  assert.equal(costs.estimateShot(db,models.LOCAL_COMFY,5,null,s).estimated_compute_seconds,900);
 });
 test('unknown prices remain null; actual bill is never fabricated from estimate',t=>{
   const {db,cloud}=fixture(t);assert.equal(costs.estimateShot(db,cloud,5,'720p').api_cost,null);
@@ -205,14 +223,15 @@ test('price schedules, monthly allocation and local compute hourly rates are hon
   costs.savePrices(db,[{provider:cloud.provider,model:cloud.model,billing_type:'monthly_subscription',price:500,currency:'CNY',resolution:'*',effective_date:'2026-01-01'},
     {provider:cloud.provider,model:cloud.model,billing_type:'per_second',price:99,currency:'CNY',resolution:'720p',effective_date:'2099-01-01'},
     {provider:models.LOCAL.provider,model:models.LOCAL.model,billing_type:'local_compute',price:3,currency:'CNY',resolution:'*',effective_date:'2026-01-01'}]);
+  models.select(db,{scope:'shots',shot_ids:[1],key:cloud.key});
   const r=hybrid.forecast(db,{requests:[{storyboard_id:1,resolution:'720p'}]}).report;
   assert.equal(r.totals.CNY.variable_api,0);assert.equal(r.totals.CNY.subscription_allocation,25);
-  db.prepare("INSERT INTO video_generations(provider,status,generation_elapsed_seconds,output_duration) VALUES('local_comfyui','completed',3600,5)").run();
+  db.prepare("INSERT INTO video_generations(provider,status,generation_elapsed_seconds,output_duration) VALUES('local_tela','completed',3600,5)").run();
   assert.equal(costs.estimateShot(db,models.LOCAL,5,null).local_compute_cost,3);
 });
 test('mixed generation dispatches to pinned cloud configs and local provider independently',async t=>{
   const {db,cloud}=fixture(t);const calls=[];
-  models.select(db,{scope:'shots',shot_ids:[1],key:models.LOCAL.key});
+  models.select(db,{scope:'shots',shot_ids:[1],key:models.LOCAL_COMFY.key});
   models.select(db,{scope:'shots',shot_ids:[2],key:cloud.key});
   models.select(db,{scope:'shots',shot_ids:[3],key:models.catalog(db).find(m=>m.model==='kling-v1').key});
   t.mock.method(comfy,'connection',async()=>({online:true}));
@@ -231,12 +250,94 @@ test('mixed generation dispatches to pinned cloud configs and local provider ind
   assert.deepEqual(db.prepare('SELECT provider FROM video_generations ORDER BY id').all().map(r=>r.provider),['local_comfyui','volces','kling']);
 });
 test('cloud confirmation guard runs before any generation or task is inserted',async t=>{
-  const {db}=fixture(t);let result,status;
+  const {db,cloud}=fixture(t);let result,status;
+  models.select(db,{scope:'shots',shot_ids:[1],key:cloud.key});
   const res={status(n){status=n;return this;},json(v){result=v;}};
   await require('../src/routes/videos')(db,log).create({body:{storyboard_id:1,drama_id:1}},res);
   assert.equal(status,409);assert.equal(result.success,false);
   assert.equal(db.prepare('SELECT COUNT(*) n FROM video_generations').get().n,0);
   assert.equal(db.prepare('SELECT COUNT(*) n FROM async_tasks').get().n,0);
+});
+test('tela frames, size resolution, buildArgs and empty LoRA persistence behave safely',t=>{
+  const {db}=fixture(t);
+  assert.equal(tela.h3Frames(4),107);
+  assert.equal(tela.h3Frames(5),124);
+  assert.equal(tela.h3Frames(10),243);
+  assert.equal(tela.h3Frames(15),362);
+  assert.deepEqual(tela.resolveSize(1024,1024),{width:1024,height:1024});
+  assert.deepEqual(tela.resolveSize(1920,1080),{width:1344,height:768});
+  assert.deepEqual(tela.resolveSize(1080,1920),{width:768,height:1344});
+  assert.throws(()=>tela.resolveSize(1024,1024,1000,1000),/32 倍数/);
+
+  const defaults=costs.settings(db).tela;
+  const i2va=tela.buildArgs({duration:5,first_frame:'a.png',prompt_file:'p.txt',output_file:'o.mp4',width:1024,height:1024,seed:7},defaults);
+  assert.ok(i2va.includes(tela.DEFAULT_TELA_LORA+':1:branch'));
+  assert.equal(i2va.includes('--last-frame'),false);
+  const fl2va=tela.buildArgs({duration:4,first_frame:'a.png',last_frame:'b.png',prompt_file:'p.txt',output_file:'o.mp4',width:768,height:1344,seed:9,loras:[{name:'l1.safetensors',strength:0.8,mode:'fold',enabled:true},{name:'l2.safetensors',strength:0.5,mode:'auto',enabled:true},{name:'off.safetensors',strength:1,mode:'branch',enabled:false}]},defaults);
+  assert.ok(fl2va.includes('--last-frame') && fl2va.includes('b.png'));
+  assert.ok(fl2va.includes('l1.safetensors:0.8:fold'));
+  assert.ok(fl2va.includes('l2.safetensors:0.5'));
+  assert.equal(fl2va.some(a=>a.includes('off.safetensors')),false);
+  const noLora=tela.buildArgs({duration:5,first_frame:'a.png',prompt_file:'p.txt',output_file:'o.mp4',width:1024,height:1024,seed:7,loras:[]},defaults);
+  const loraIdx=noLora.indexOf('--lora');
+  assert.equal(noLora[loraIdx+1],'none');
+
+  costs.saveSettings(db,{tela:{...defaults,steps:20,loras:[]}});
+  assert.deepEqual(costs.settings(db).tela.loras,[]);
+  costs.saveSettings(db,{retry_multiplier:1.5});
+  assert.deepEqual(costs.settings(db).tela.loras,[]);
+  assert.equal(costs.settings(db).tela.steps,20);
+});
+test('freeComfyUiMemory unloads VRAM when queue is empty and skips when offline',async t=>{
+  let freed=false;
+  const server=http.createServer((req,res)=>{
+    res.setHeader('content-type','application/json');
+    if(req.url==='/queue') return res.end(JSON.stringify({queue_running:[],queue_pending:[]}));
+    if(req.url==='/free' && req.method==='POST'){freed=true;return res.end('{}');}
+    res.statusCode=404;res.end('{}');
+  });
+  await new Promise(r=>server.listen(0,'127.0.0.1',r));
+  t.after(()=>new Promise(r=>server.close(r)));
+  const r=await tela.freeComfyUiMemory(`http://127.0.0.1:${server.address().port}`);
+  assert.equal(r.freed,true);assert.equal(freed,true);
+  const offline=await tela.freeComfyUiMemory('http://127.0.0.1:1');
+  assert.equal(offline.skipped,true);assert.equal(offline.reason,'offline');
+});
+test('runLocalTela saves completed MP4 with zero API cost and supports cancel',async t=>{
+  const {db}=fixture(t);
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'lmd-tela-test-'));
+  const sharp=require('sharp');
+  const config=require('../src/config');
+  t.mock.method(config,'loadConfig',()=>({storage:{local_path:root}}));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const first=path.join(root,'first.png');
+  await sharp({create:{width:256,height:256,channels:3,background:'#334455'}}).png().toFile(first);
+  t.mock.method(require('../src/services/aiClient'),'generateText',async()=>validPrompt());
+  t.mock.method(tela,'freeComfyUiMemory',async()=>({freed:true}));
+  t.mock.method(tela,'render',async(input)=>{
+    fs.mkdirSync(path.dirname(input.output_file),{recursive:true});
+    fs.writeFileSync(input.output_file,Buffer.concat([Buffer.from([0,0,0,24]),Buffer.from('ftypisom00000000')]));
+    return {destination:input.output_file,generation_elapsed_seconds:12.5};
+  });
+  t.mock.method(comfy,'probeDuration',()=>5.17);
+  const id=Number(db.prepare("INSERT INTO video_generations(storyboard_id,drama_id,episode_id,provider,model,duration,first_frame_url,prompt,status,started_at,estimated_cost) VALUES(1,1,1,'local_tela','tela-minimax-h3',5,'/static/first.png','prompt','processing',?,0)")
+    .run(new Date().toISOString()).lastInsertRowid);
+  await hybrid.runLocalTela(db,log,id);
+  const row=db.prepare('SELECT * FROM video_generations WHERE id=?').get(id);
+  assert.equal(row.status,'completed',row.error_msg);
+  assert.equal(row.actual_cost,0);
+  assert.equal(row.output_duration,5.17);
+  assert.equal(row.generation_elapsed_seconds,12.5);
+  assert.match(row.video_url,/\/videos\/tela_\d+\.mp4$/);
+  assert.equal(db.prepare('SELECT video_url FROM storyboards WHERE id=1').get().video_url,row.video_url);
+
+  let cancelKilled=false;
+  t.mock.method(tela,'cancelProcess',()=>{cancelKilled=true;return true;});
+  const id2=Number(db.prepare("INSERT INTO video_generations(storyboard_id,drama_id,episode_id,provider,model,duration,status,started_at,estimated_cost) VALUES(1,1,1,'local_tela','tela-minimax-h3',5,'processing',?,0)")
+    .run(new Date().toISOString()).lastInsertRowid);
+  await hybrid.cancel(db,id2);
+  assert.equal(cancelKilled,true);
+  assert.equal(db.prepare('SELECT status FROM video_generations WHERE id=?').get(id2).status,'cancelled');
 });
 test('FFmpeg compose resolves H3 clip URL while preserving storyboard reference image path',async t=>{
   const {db}=fixture(t);let mergeRequest;

@@ -35,18 +35,26 @@ function localImage(source, root) {
     relative = u.pathname;
   }
   relative = decodeURIComponent(relative.replace(/^\/?static\//, ''));
-  const file = path.resolve(root, relative);
-  const rel = path.relative(path.resolve(root), file);
-  if (rel.startsWith('..') || path.isAbsolute(rel)) throw new Error('参考图不在 Media Library 中');
+  const resolvedRoot = path.resolve(root);
+  const file = path.resolve(resolvedRoot, relative);
+  const rel = path.relative(resolvedRoot, file);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) throw new Error('参考图不在 Media Library 中');
   if (!fs.existsSync(file) || fs.statSync(file).size > 50 * 1024 * 1024) throw new Error('参考图不存在或大于 50MB');
-  return file;
+  const realRoot = fs.existsSync(resolvedRoot) ? fs.realpathSync(resolvedRoot) : resolvedRoot;
+  const realFile = fs.realpathSync(file);
+  const realRel = path.relative(realRoot, realFile);
+  if (!realRel || realRel.startsWith('..') || path.isAbsolute(realRel)) throw new Error('参考图不在 Media Library 中');
+  return realFile;
 }
 
 async function upload(base, file) {
   const boundary = '----LocalMiniDrama' + randomUUID();
-  const name = 'lmd_' + randomUUID() + (path.extname(file).toLowerCase() || '.png');
+  const isBufferInput = Buffer.isBuffer(file) || (file && Buffer.isBuffer(file.buffer));
+  const payload = Buffer.isBuffer(file) ? file : isBufferInput ? file.buffer : fs.readFileSync(file);
+  const rawName = Buffer.isBuffer(file) ? 'upload.png' : isBufferInput ? (file.filename || 'upload.png') : file;
+  const name = 'lmd_' + randomUUID() + (path.extname(rawName).toLowerCase() || '.png');
   const bytes = Buffer.concat([Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="image"; filename="${name}"\r\nContent-Type: application/octet-stream\r\n\r\n`),
-    fs.readFileSync(file), Buffer.from(`\r\n--${boundary}\r\nContent-Disposition: form-data; name="type"\r\n\r\ninput\r\n--${boundary}--\r\n`)]);
+    payload, Buffer.from(`\r\n--${boundary}\r\nContent-Disposition: form-data; name="type"\r\n\r\ninput\r\n--${boundary}--\r\n`)]);
   const r = await request(base, '/upload/image', bytes, { 'Content-Type': `multipart/form-data; boundary=${boundary}` }, 30000);
   if (!r.name) throw new Error('ComfyUI 上传未返回图像名');
   return r.subfolder ? r.subfolder + '/' + r.name : r.name;

@@ -31,6 +31,8 @@ async function generateStory(db, log, body) {
   const rawText = await aiClient.generateText(db, log, 'text', userPrompt, systemPrompt, {
     scene_key: 'story_generation',
     model: body.model || undefined,
+    dramaId: body.drama_id || undefined,
+    contentMode: body.content_mode ?? body.contentMode ?? undefined,
     temperature: 0.8,
     min_max_tokens: minTokensNeeded,
   });

@@ -33,14 +33,32 @@
         <p class="field-hint">选「官方 OpenAPI」路径时，请用本项并填写 AK/SK；选「Bearer」仅适合 <code>/asset/…</code> 等中转。</p>
       </el-form-item>
       <el-form-item v-if="authMode === 'bearer'" label="API Key">
-        <el-input v-model="apiKey" type="password" show-password placeholder="推理用 ARK / 中转 API Key" clearable />
+        <el-input
+          v-model="apiKey"
+          type="password"
+          show-password
+          :placeholder="hasSavedApiKey ? '已配置，留空保持不变' : '推理用 ARK / 中转 API Key'"
+          clearable
+        />
       </el-form-item>
       <template v-else>
         <el-form-item label="Access Key ID">
-          <el-input v-model="accessKeyId" placeholder="控制台 IAM Access Key ID" clearable />
+          <el-input
+            v-model="accessKeyId"
+            type="password"
+            show-password
+            :placeholder="hasSavedAccessKeyId ? '已配置，留空保持不变' : '控制台 IAM Access Key ID'"
+            clearable
+          />
         </el-form-item>
         <el-form-item label="Secret Key">
-          <el-input v-model="secretAccessKey" type="password" show-password placeholder="Secret Access Key" clearable />
+          <el-input
+            v-model="secretAccessKey"
+            type="password"
+            show-password
+            :placeholder="hasSavedSecretAccessKey ? '已配置，留空保持不变' : 'Secret Access Key'"
+            clearable
+          />
         </el-form-item>
         <el-form-item label="Region">
           <el-input v-model="signRegion" placeholder="可空：国内 ark 多为 cn-beijing；BytePlus 国际多为 ap-southeast-1" clearable />
@@ -267,6 +285,10 @@ const emit = defineEmits(['saved'])
 
 const baseUrl = ref('')
 const apiKey = ref('')
+const hasSavedApiKey = ref(false)
+const hasSavedAccessKeyId = ref(false)
+const hasSavedSecretAccessKey = ref(false)
+const keySourceConfigId = ref(null)
 const pathMode = ref('open_api_query')
 const apiVersion = ref('2024-01-01')
 /** OpenAPI 可选查询参数 ProjectName（与控制台项目对应，便于 IAM 精确到 project/某工程 而非 project/*） */
@@ -349,8 +371,10 @@ async function loadFromSavedRow(row) {
   if (!row) return
   row = await aiAPI.get(row.id)
   savedConfigId.value = row.id
+  keySourceConfigId.value = row.id
   baseUrl.value = (row.base_url || '').replace(/\/$/, '')
-  apiKey.value = row.api_key || ''
+  apiKey.value = ''
+  hasSavedApiKey.value = !!row.has_api_key
   const s = parseSettingsJson(row.settings)
   authMode.value = s.auth_mode || 'volc_sign'
   pathMode.value = s.path_mode || 'open_api_query'
@@ -358,8 +382,10 @@ async function loadFromSavedRow(row) {
   projectName.value = s.project_name || ''
   billingModel.value = s.billing_model || ''
   assetGroupIdForCert.value = s.asset_group_id || ''
-  accessKeyId.value = s.access_key_id || ''
-  secretAccessKey.value = s.secret_access_key || ''
+  accessKeyId.value = ''
+  hasSavedAccessKeyId.value = !!row.has_access_key_id
+  secretAccessKey.value = ''
+  hasSavedSecretAccessKey.value = !!row.has_secret_access_key
   signRegion.value = s.sign_region || ''
   if (assetGroupIdForCert.value) assetGroupIdInput.value = assetGroupIdForCert.value
 }
@@ -397,6 +423,10 @@ async function saveToAiConfig() {
     ElMessage.warning('请填写默认资产组 Id（创作页 SD2 认证需要）')
     return
   }
+  if (!savedConfigId.value && authMode.value === 'bearer' && !apiKey.value.trim()) {
+    ElMessage.warning('首次保存 SD2 资产库配置时请输入一次 API Key')
+    return
+  }
   const settings = {
     auth_mode: authMode.value,
     path_mode: pathMode.value,
@@ -406,8 +436,8 @@ async function saveToAiConfig() {
     asset_group_id: assetGroupIdForCert.value.trim(),
   }
   if (authMode.value === 'volc_sign') {
-    settings.access_key_id = accessKeyId.value.trim()
-    settings.secret_access_key = secretAccessKey.value.trim()
+    if (accessKeyId.value.trim()) settings.access_key_id = accessKeyId.value.trim()
+    if (secretAccessKey.value.trim()) settings.secret_access_key = secretAccessKey.value.trim()
     if (signRegion.value.trim()) settings.sign_region = signRegion.value.trim()
   }
   const payload = {
@@ -415,7 +445,9 @@ async function saveToAiConfig() {
     name: 'SD2 资产库',
     provider: 'model_ark',
     base_url: baseUrl.value.trim(),
-    api_key: authMode.value === 'bearer' ? apiKey.value : '',
+    ...(savedConfigId.value && authMode.value === 'bearer' && !apiKey.value.trim()
+      ? {}
+      : { api_key: authMode.value === 'bearer' ? apiKey.value : '' }),
     model: ['-'],
     default_model: '-',
     priority: 10,
@@ -479,8 +511,10 @@ async function onFillFromSaved(id) {
   const c = await aiAPI.get(id)
   if (!c) return
   baseUrl.value = (c.base_url || '').replace(/\/$/, '')
-  apiKey.value = c.api_key || ''
-  ElMessage.success('已填入所选配置的 Base URL 与 API Key')
+  apiKey.value = ''
+  hasSavedApiKey.value = !!c.has_api_key
+  keySourceConfigId.value = c.id
+  ElMessage.success('已填入所选配置的 Base URL，测试或调用将复用其已保存的 API Key')
 }
 
 function onGroupRowChange(row) {
@@ -501,18 +535,18 @@ function mergeBillingModel(payload, withModel) {
 function connReady() {
   if (!baseUrl.value.trim()) return false
   if (authMode.value === 'volc_sign') {
-    return !!(accessKeyId.value.trim() && secretAccessKey.value.trim())
+    return !!((accessKeyId.value.trim() || hasSavedAccessKeyId.value) && (secretAccessKey.value.trim() || hasSavedSecretAccessKey.value))
   }
-  return !!apiKey.value.trim()
+  return !!(apiKey.value.trim() || hasSavedApiKey.value)
 }
 
 function connWarn() {
   if (!baseUrl.value.trim()) return '请先填写 Base URL'
   if (authMode.value === 'volc_sign') {
-    if (!accessKeyId.value.trim() || !secretAccessKey.value.trim()) {
+    if ((!accessKeyId.value.trim() && !hasSavedAccessKeyId.value) || (!secretAccessKey.value.trim() && !hasSavedSecretAccessKey.value)) {
       return '官方 OpenAPI 请填写 Access Key ID 与 Secret Access Key（控制台 IAM，非推理 API Key）'
     }
-  } else if (!apiKey.value.trim()) {
+  } else if (!apiKey.value.trim() && !hasSavedApiKey.value) {
     return '请先填写 API Key'
   }
   if (authMode.value === 'volc_sign' && pathMode.value !== 'open_api_query') {
@@ -524,6 +558,7 @@ function connWarn() {
 async function call(action, payload, opts = {}) {
   const { withBillingModel = false } = opts
   const body = {
+    config_id: (authMode.value === 'bearer' ? (keySourceConfigId.value || savedConfigId.value) : savedConfigId.value) || undefined,
     base_url: baseUrl.value.trim(),
     action,
     path_mode: pathMode.value,
@@ -535,10 +570,10 @@ async function call(action, payload, opts = {}) {
     body.project_name = projectName.value.trim()
   }
   if (authMode.value === 'bearer') {
-    body.api_key = apiKey.value
+    if (apiKey.value.trim()) body.api_key = apiKey.value
   } else {
-    body.access_key_id = accessKeyId.value.trim()
-    body.secret_access_key = secretAccessKey.value.trim()
+    if (accessKeyId.value.trim()) body.access_key_id = accessKeyId.value.trim()
+    if (secretAccessKey.value.trim()) body.secret_access_key = secretAccessKey.value.trim()
     if (signRegion.value.trim()) body.sign_region = signRegion.value.trim()
   }
   return aiAPI.modelArkAsset(body)

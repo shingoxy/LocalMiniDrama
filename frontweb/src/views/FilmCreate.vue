@@ -303,7 +303,7 @@
                     :name="String(ep.id)"
                   >
                     <el-input
-                      :model-value="ep.script_content || ''"
+                      :model-value="resolveEpisodeScriptText(ep)"
                       type="textarea"
                       :rows="12"
                       readonly
@@ -407,6 +407,53 @@
           >
             生成文本框架
           </el-button>
+          <el-button
+            type="success"
+            plain
+            :loading="batchAllPromptsRunning"
+            :disabled="!dramaId || pipelineRunning || batchAllImagesRunning || batchImageRunning || batchVideoRunning || batchAllPromptsRunning || batchCharPromptRunning || batchPropPromptRunning || batchScenePromptRunning || batchSbPromptRunning"
+            title="依次补齐角色、道具、场景、分镜的缺失提示词，完成后可 Unload 本地文字模型再生图"
+            @click="startBatchAllPrompts"
+          >
+            批量生成全部提示词
+          </el-button>
+          <el-button
+            v-if="batchAllPromptsRunning"
+            type="danger"
+            plain
+            @click="stopBatchAllPrompts"
+          >
+            停止提示词
+          </el-button>
+          <span v-if="batchAllPromptsRunning && batchAllPromptsStage" style="font-size:12px;color:#67c23a">
+            {{ batchAllPromptsStage }}
+          </span>
+          <el-button
+            type="primary"
+            plain
+            :loading="batchAllImagesRunning"
+            :disabled="!dramaId || pipelineRunning || batchAllPromptsRunning || batchAllImagesRunning || batchCharImageRunning || batchPropImageRunning || batchSceneImageRunning || batchImageRunning || batchVideoRunning"
+            title="提示词就绪并 Unload 文字模型后，依次串行生成：角色图 → 道具图 → 场景图 → 分镜/首尾帧"
+            @click="startBatchAllImages"
+          >
+            一键生成全部图片
+          </el-button>
+          <el-button
+            v-if="batchAllImagesRunning"
+            type="danger"
+            plain
+            @click="stopBatchAllImages"
+          >
+            停止生图
+          </el-button>
+          <span v-if="batchAllImagesRunning && batchAllImagesStage" style="font-size:12px;color:#409eff">
+            {{ batchAllImagesStage }}
+          </span>
+          <el-tooltip content="开启后：点击单个或批量生图/生分镜图时，跳过隐式文字 AI 润色与连戏快照，避免唤醒已 Unload 的本地 Strata 抢占显存" placement="top">
+            <el-checkbox v-model="skipAiOnImageGen" style="margin-left:4px" @change="onSkipAiOnImageGenChange">
+              生图跳过文字AI
+            </el-checkbox>
+          </el-tooltip>
           <template v-if="pipelineRunning">
             <el-button v-if="!pipelinePaused" type="warning" @click="pipelinePaused = true">⏸ 暂停</el-button>
             <el-button v-else type="success" @click="onPipelineResume">▶ 继续</el-button>
@@ -465,25 +512,72 @@
             </div>
             <div v-show="!charactersBlockCollapsed" class="resource-block-body">
               <div class="asset-actions">
+                <el-radio-group v-model="characterScopeMode" size="small">
+                  <el-radio-button value="all">全剧角色 ({{ allDramaCharacters.length }})</el-radio-button>
+                  <el-radio-button value="episode">本集出场 ({{ characters.length }})</el-radio-button>
+                </el-radio-group>
                 <el-button type="primary" size="small" :loading="charactersGenerating" :disabled="!dramaId" @click="onGenerateCharacters">
-                  剧本自动提取角色
+                  全剧自动提取角色
                 </el-button>
                 <el-button size="small" :disabled="!dramaId" @click="openAddCharacter">添加角色</el-button>
+                <el-button
+                  size="small"
+                  type="success"
+                  plain
+                  :loading="batchCharPromptRunning"
+                  :disabled="!allDramaCharacters.length || batchAllPromptsRunning || batchCharPromptRunning || batchCharImageRunning"
+                  @click="onBatchGenerateCharacterPrompts()"
+                >
+                  批量生成角色提示词
+                </el-button>
+                <el-button v-if="batchCharPromptRunning" size="small" type="danger" plain @click="batchCharPromptStopping = true">停止</el-button>
+                <span v-if="batchCharPromptRunning" style="font-size:12px;color:#67c23a">
+                  {{ batchCharPromptProgress.current }}/{{ batchCharPromptProgress.total }}
+                </span>
+                <el-button
+                  size="small"
+                  type="primary"
+                  plain
+                  :loading="batchCharImageRunning"
+                  :disabled="!allDramaCharacters.length || batchAllPromptsRunning || batchCharPromptRunning || batchCharImageRunning"
+                  @click="onBatchGenerateAllCharacterImages()"
+                >
+                  一键生成全部角色图
+                </el-button>
+                <el-button v-if="batchCharImageRunning" size="small" type="danger" plain @click="batchCharImageStopping = true">停止</el-button>
+                <span v-if="batchCharImageRunning" style="font-size:12px;color:#409eff">
+                  {{ batchCharImageProgress.current }}/{{ batchCharImageProgress.total }} {{ batchCharImageProgress.label }}
+                </span>
                 <el-button size="small" @click="showCharLibrary = true">本剧角色库</el-button>
               </div>
               <div class="asset-list asset-list-two">
-                <div v-for="char in characters" :key="char.id" class="asset-item asset-item-left-right">
+                <div v-for="char in displayedCharacters" :key="char.id" class="asset-item asset-item-left-right">
                   <div class="asset-info">
                     <div class="asset-name">
-                      <span style="display:inline-flex;align-items:center;gap:4px;flex:1;min-width:0;overflow:hidden">
-                        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ char.name }}</span>
-                        <el-tag v-if="char.role" size="small" effect="plain" :type="char.role === 'main' ? 'danger' : char.role === 'supporting' ? 'warning' : 'info'" style="flex-shrink:0;padding:0 5px;font-size:11px;height:18px;line-height:18px">{{ charRoleLabel(char.role) }}</el-tag>
-                      </span>
+                      <span class="char-name-text">{{ char.name }}</span>
                       <el-button type="danger" text size="small" class="btn-delete-icon" title="删除" @click="onDeleteCharacter(char)">
                         <el-icon><Delete /></el-icon>
                       </el-button>
                     </div>
+                    <div class="asset-tags-row">
+                      <el-tag v-if="char.role" size="small" effect="plain" :type="char.role === 'main' ? 'danger' : char.role === 'supporting' ? 'warning' : 'info'">{{ charRoleLabel(char.role) }}</el-tag>
+                      <el-tag v-if="char.nsfw_level && char.nsfw_level !== 'none'" size="small" effect="dark" :type="char.nsfw_level === 'explicit' ? 'danger' : 'warning'">NSFW·{{ charNsfwLabel(char.nsfw_level) }}</el-tag>
+                      <el-tag size="small" effect="plain" :type="String(char.polished_prompt || '').trim() ? 'success' : 'info'">{{ String(char.polished_prompt || '').trim() ? 'SFW提示词就绪' : '待生SFW提示词' }}</el-tag>
+                      <el-tag v-if="isNsfwEligible(char)" size="small" effect="plain" :type="String(char.polished_prompt_nsfw || '').trim() ? 'warning' : 'info'">{{ String(char.polished_prompt_nsfw || '').trim() ? 'NSFW提示词就绪' : '待生NSFW提示词' }}</el-tag>
+                    </div>
+                    <div class="char-multiseed-row">
+                      <el-checkbox
+                        :model-value="isMultiSeedEnabled(char)"
+                        :disabled="multiSeedSavingIds.has(char.id)"
+                        size="small"
+                        @change="(val) => onToggleCharMultiSeed(char, val)"
+                      >
+                        多Seed抽卡（{{ MULTI_SEED_COUNT }}张备选）
+                      </el-checkbox>
+                      <span v-if="char.role === 'main' && char.multi_seed == null" class="char-multiseed-hint">主角默认</span>
+                    </div>
                     <div class="asset-desc-full">{{ char.appearance || char.description || '暂无描述' }}</div>
+                    <div v-if="char.description && char.appearance" class="asset-char-relation">关系/简介：{{ char.description }}</div>
                     <div class="asset-btns">
                       <el-button size="small" @click="editCharacter(char)">编辑</el-button>
                       <el-button size="small" :loading="addingCharToLibraryId === char.id" :disabled="!hasAssetImage(char)" @click="onAddCharacterToLibrary(char)">
@@ -579,14 +673,42 @@
                       <div v-else class="cover-placeholder">暂无图</div>
                       <div v-if="dragOverResourceKey === 'char-' + char.id" class="asset-cover-drop-hint">松开上传</div>
                     </div>
-                    <div v-if="char.image_candidate" class="asset-candidate-actions">
-                      <span>候选 #{{ char.image_candidate.id }}，未选用</span>
-                      <el-button text size="small" @click="openImagePreview(assetImageUrl(char.image_candidate))">预览</el-button>
-                      <el-button type="primary" size="small" :loading="selectingAssetCandidateId === char.image_candidate.id" @click="selectAssetCandidate(char)">选用</el-button>
+                    <div v-if="(char.image_candidates?.length || 0) > 1 || char.image_candidate" class="char-candidate-pool">
+                      <div class="char-pool-header">备选卡池（{{ char.image_candidates?.length || 0 }}张）</div>
+                      <div class="char-candidate-grid">
+                        <div
+                          v-for="cand in (char.image_candidates || [])"
+                          :key="'sfw-cand-' + cand.id"
+                          class="char-cand-item"
+                          :class="{ 'is-selected': cand.is_selected }"
+                        >
+                          <div
+                            class="char-cand-thumb"
+                            :title="`Seed: ${cand.seed ?? '未知'} · 点击查看大图`"
+                            @click="openImagePreview(assetImageUrl(cand))"
+                          >
+                            <img :src="assetImageUrl(cand)" alt="" />
+                            <button
+                              v-if="!cand.is_selected"
+                              type="button"
+                              class="char-cand-del"
+                              title="删除此废卡"
+                              @click.stop="deleteCharacterCandidate(char, cand)"
+                            >×</button>
+                          </div>
+                          <button
+                            type="button"
+                            class="char-cand-act"
+                            :class="{ 'is-active': cand.is_selected }"
+                            :disabled="cand.is_selected || selectingAssetCandidateId === cand.id"
+                            @click.stop="selectCharacterCandidate(char, cand, 'sfw')"
+                          >{{ cand.is_selected ? '主图' : '选用' }}</button>
+                        </div>
+                      </div>
                     </div>
-                    <!-- 额外参考图条 -->
-                    <div v-if="parseExtraImages(char).length" class="extra-images-strip">
-                      <div v-for="ep in parseExtraImages(char)" :key="ep" class="extra-thumb" :title="'点击设为主图（悬停左上角可放大预览）'">
+                    <!-- 额外参考图条（排除已在备选卡池中的路径避免重复） -->
+                    <div v-if="getExtraImagesNotInCandidates(char).length" class="extra-images-strip">
+                      <div v-for="ep in getExtraImagesNotInCandidates(char)" :key="ep" class="extra-thumb" :title="'点击设为主图（悬停左上角可放大预览）'">
                         <img :src="localPathToUrl(ep)" alt="" @click="onSetPrimaryImage('character', char, ep)" />
                         <button class="thumb-preview-btn" title="放大预览" @click.stop="openImagePreview(localPathToUrl(ep))">
                           <el-icon :size="10"><ZoomIn /></el-icon>
@@ -597,16 +719,136 @@
                     <div class="asset-cover-actions">
                       <el-button type="primary" size="small" :loading="generatingCharIds.has(char.id)" @click="onGenerateCharacterImage(char)">
                         <el-icon v-if="!generatingCharIds.has(char.id)"><MagicStick /></el-icon>
-                        AI 生成
+                        <template v-if="charDrawProgress[char.id] && charDrawProgress[char.id].total > 1">
+                          {{ charDrawProgress[char.id].current }}/{{ charDrawProgress[char.id].total }}
+                        </template>
+                        <template v-else>{{ isMultiSeedEnabled(char) ? `AI 生成 ×${MULTI_SEED_COUNT}` : 'AI 生成' }}</template>
                       </el-button>
-                      <el-button type="success" size="small" :loading="uploadingResourceId === 'char-' + char.id" @click="onUploadResourceClick('character', char.id)">
+                      <el-button
+                        v-if="charDrawProgress[char.id] && charDrawProgress[char.id].total > 1"
+                        type="danger"
+                        plain
+                        size="small"
+                        class="char-stop-btn"
+                        @click="stopCharDraw(char.id, 'sfw')"
+                      >停止</el-button>
+                      <el-button v-else type="success" size="small" :loading="uploadingResourceId === 'char-' + char.id" @click="onUploadResourceClick('character', char.id)">
                         <el-icon v-if="uploadingResourceId !== 'char-' + char.id"><Upload /></el-icon>
                         上传
                       </el-button>
                     </div>
+                    <!-- 绑定 NSFW 角色图槽位（默认毛玻璃隐藏，单图独立切换） -->
+                    <div v-if="isNsfwEligible(char)" class="asset-nsfw-slot">
+                      <div class="asset-nsfw-header">
+                        <span>NSFW 绑定图</span>
+                        <el-button
+                          v-if="nsfwPreviewUrl(char)"
+                          text
+                          size="small"
+                          class="nsfw-toggle-btn"
+                          @click.stop="toggleNsfwReveal(char.id)"
+                        >{{ isNsfwRevealed(char.id) ? '模糊隐藏' : '显示' }}</el-button>
+                      </div>
+                      <div
+                        class="asset-cover asset-cover--nsfw"
+                        :class="{ 'asset-cover--clickable': !!nsfwPreviewUrl(char) }"
+                        role="button"
+                        tabindex="0"
+                        @click="nsfwPreviewUrl(char) && (isNsfwRevealed(char.id) ? openImagePreview(nsfwPreviewUrl(char)) : toggleNsfwReveal(char.id))"
+                      >
+                        <img
+                          v-if="nsfwPreviewUrl(char)"
+                          :src="nsfwPreviewUrl(char)"
+                          class="cover-img"
+                          :class="{ 'nsfw-blurred': !isNsfwRevealed(char.id) }"
+                          alt=""
+                        />
+                        <div v-else class="cover-placeholder">待生成 NSFW 图</div>
+                        <div
+                          v-if="nsfwPreviewUrl(char) && !isNsfwRevealed(char.id)"
+                          class="nsfw-blur-mask"
+                          @click.stop="toggleNsfwReveal(char.id)"
+                        >
+                          <span class="nsfw-mask-text">NSFW · 点击显示</span>
+                        </div>
+                        <button
+                          v-if="nsfwPreviewUrl(char) && isNsfwRevealed(char.id)"
+                          type="button"
+                          class="nsfw-hide-pill"
+                          @click.stop="toggleNsfwReveal(char.id)"
+                        >隐藏</button>
+                      </div>
+                      <div v-if="(char.nsfw_image_candidates?.length || 0) > 1 || char.nsfw_image_candidate" class="char-candidate-pool char-candidate-pool--nsfw">
+                        <div class="char-pool-header char-pool-header--nsfw">NSFW 备选（{{ char.nsfw_image_candidates?.length || 0 }}张 · 逐张点击显隐）</div>
+                        <div class="char-candidate-grid">
+                          <div
+                            v-for="cand in (char.nsfw_image_candidates || [])"
+                            :key="'nsfw-cand-' + cand.id"
+                            class="char-cand-item"
+                            :class="{ 'is-selected': cand.is_selected }"
+                          >
+                            <div
+                              class="char-cand-thumb"
+                              :title="isNsfwRevealed('cand-' + cand.id) ? `Seed: ${cand.seed ?? '未知'} · 点击查看大图` : '点击显示 NSFW 候选图'"
+                              @click="isNsfwRevealed('cand-' + cand.id) ? openImagePreview(assetImageUrl(cand)) : toggleNsfwReveal('cand-' + cand.id)"
+                            >
+                              <img
+                                :src="assetImageUrl(cand)"
+                                :class="{ 'char-cand-blur': !isNsfwRevealed('cand-' + cand.id) }"
+                                alt=""
+                              />
+                              <div
+                                v-if="!isNsfwRevealed('cand-' + cand.id)"
+                                class="char-cand-mask"
+                                @click.stop="toggleNsfwReveal('cand-' + cand.id)"
+                              >显</div>
+                              <button
+                                v-else
+                                type="button"
+                                class="char-cand-rehide"
+                                title="重新模糊隐藏"
+                                @click.stop="toggleNsfwReveal('cand-' + cand.id)"
+                              >隐</button>
+                              <button
+                                v-if="!cand.is_selected"
+                                type="button"
+                                class="char-cand-del"
+                                title="删除此废卡"
+                                @click.stop="deleteCharacterCandidate(char, cand)"
+                              >×</button>
+                            </div>
+                            <button
+                              type="button"
+                              class="char-cand-act char-cand-act--nsfw"
+                              :class="{ 'is-active': cand.is_selected }"
+                              :disabled="cand.is_selected || selectingAssetCandidateId === cand.id"
+                              @click.stop="selectCharacterCandidate(char, cand, 'nsfw')"
+                            >{{ cand.is_selected ? '主图' : '选用' }}</button>
+                          </div>
+                        </div>
+                      </div>
+                      <div class="asset-cover-actions">
+                        <el-button type="danger" plain size="small" :loading="generatingCharNsfwIds.has(char.id)" @click="onGenerateCharacterNsfwImage(char)">
+                          <template v-if="charNsfwDrawProgress[char.id] && charNsfwDrawProgress[char.id].total > 1">
+                            {{ charNsfwDrawProgress[char.id].current }}/{{ charNsfwDrawProgress[char.id].total }}
+                          </template>
+                          <template v-else>{{ isMultiSeedEnabled(char) ? `AI 生成 NSFW ×${MULTI_SEED_COUNT}` : 'AI 生成 NSFW' }}</template>
+                        </el-button>
+                        <el-button
+                          v-if="charNsfwDrawProgress[char.id] && charNsfwDrawProgress[char.id].total > 1"
+                          type="danger"
+                          size="small"
+                          class="char-stop-btn"
+                          @click="stopCharDraw(char.id, 'nsfw')"
+                        >停止</el-button>
+                        <el-button v-else type="warning" plain size="small" :loading="uploadingResourceId === 'char-nsfw-' + char.id" @click="onUploadResourceClick('character_nsfw', char.id)">
+                          上传
+                        </el-button>
+                      </div>
+                    </div>
                   </div>
                 </div>
-                <div v-if="characters.length === 0" class="empty-tip">暂无角色，请先「AI 生成角色」或在上一步保存剧本后提取</div>
+                <div v-if="displayedCharacters.length === 0" class="empty-tip">{{ characterScopeMode === 'all' ? '暂无角色，请先「全剧自动提取角色」或添加角色' : '本集暂无出场角色，可切换「全剧角色」查看全部' }}</div>
               </div>
             </div>
           </div>
@@ -621,6 +863,34 @@
               <div class="asset-actions">
                 <el-button type="primary" size="small" :loading="propsExtracting" :disabled="!currentEpisodeId" @click="onExtractProps">从剧本提取道具</el-button>
                 <el-button size="small" :disabled="!dramaId" @click="showAddProp = true">添加道具</el-button>
+                <el-button
+                  size="small"
+                  type="success"
+                  plain
+                  :loading="batchPropPromptRunning"
+                  :disabled="!props.length || batchAllPromptsRunning || batchPropPromptRunning || batchPropImageRunning || batchAllImagesRunning"
+                  @click="onBatchGeneratePropPrompts()"
+                >
+                  批量生成道具提示词
+                </el-button>
+                <el-button v-if="batchPropPromptRunning" size="small" type="danger" plain @click="batchPropPromptStopping = true">停止</el-button>
+                <span v-if="batchPropPromptRunning" style="font-size:12px;color:#67c23a">
+                  {{ batchPropPromptProgress.current }}/{{ batchPropPromptProgress.total }}
+                </span>
+                <el-button
+                  size="small"
+                  type="primary"
+                  plain
+                  :loading="batchPropImageRunning"
+                  :disabled="!props.length || batchAllPromptsRunning || batchPropPromptRunning || batchPropImageRunning || batchAllImagesRunning"
+                  @click="onBatchGenerateAllPropImages(propUseQuadGrid)"
+                >
+                  一键生成全部道具图
+                </el-button>
+                <el-button v-if="batchPropImageRunning" size="small" type="danger" plain @click="batchPropImageStopping = true">停止</el-button>
+                <span v-if="batchPropImageRunning" style="font-size:12px;color:#409eff">
+                  {{ batchPropImageProgress.current }}/{{ batchPropImageProgress.total }} {{ batchPropImageProgress.label }}
+                </span>
                 <el-button size="small" @click="showPropLibrary = true">本剧道具库</el-button>
               </div>
               <div class="prop-gen-mode" style="margin: 8px 0; font-size: 13px;">
@@ -630,7 +900,10 @@
                 <div v-for="prop in props" :key="prop.id" class="asset-item asset-item-left-right">
                   <div class="asset-info">
                     <div class="asset-name">
-                      <span>{{ prop.name }}</span>
+                      <span style="display:inline-flex;align-items:center;gap:4px;min-width:0">
+                        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ prop.name }}</span>
+                        <el-tag size="small" effect="plain" :type="String(prop.prompt || '').trim() ? 'success' : 'info'" style="flex-shrink:0;padding:0 5px;font-size:11px;height:18px;line-height:18px">{{ String(prop.prompt || '').trim() ? '提示词就绪' : '待生提示词' }}</el-tag>
+                      </span>
                       <el-button type="danger" text size="small" class="btn-delete-icon" title="删除" @click="onDeleteProp(prop)">
                         <el-icon><Delete /></el-icon>
                       </el-button>
@@ -727,6 +1000,34 @@
                   从剧本提取场景
                 </el-button>
                 <el-button size="small" :disabled="!dramaId" @click="openAddScene">添加场景</el-button>
+                <el-button
+                  size="small"
+                  type="success"
+                  plain
+                  :loading="batchScenePromptRunning"
+                  :disabled="!scenes.length || batchAllPromptsRunning || batchScenePromptRunning || batchSceneImageRunning || batchAllImagesRunning"
+                  @click="onBatchGenerateScenePrompts(sceneUseQuadGrid)"
+                >
+                  批量生成场景提示词
+                </el-button>
+                <el-button v-if="batchScenePromptRunning" size="small" type="danger" plain @click="batchScenePromptStopping = true">停止</el-button>
+                <span v-if="batchScenePromptRunning" style="font-size:12px;color:#67c23a">
+                  {{ batchScenePromptProgress.current }}/{{ batchScenePromptProgress.total }}
+                </span>
+                <el-button
+                  size="small"
+                  type="primary"
+                  plain
+                  :loading="batchSceneImageRunning"
+                  :disabled="!scenes.length || batchAllPromptsRunning || batchScenePromptRunning || batchSceneImageRunning || batchAllImagesRunning"
+                  @click="onBatchGenerateAllSceneImages(sceneUseQuadGrid)"
+                >
+                  一键生成全部场景图
+                </el-button>
+                <el-button v-if="batchSceneImageRunning" size="small" type="danger" plain @click="batchSceneImageStopping = true">停止</el-button>
+                <span v-if="batchSceneImageRunning" style="font-size:12px;color:#409eff">
+                  {{ batchSceneImageProgress.current }}/{{ batchSceneImageProgress.total }} {{ batchSceneImageProgress.label }}
+                </span>
                 <el-button size="small" @click="showSceneLibrary = true">本剧场景库</el-button>
               </div>
               <div class="scene-gen-mode" style="margin: 8px 0; font-size: 13px;">
@@ -736,7 +1037,10 @@
                 <div v-for="scene in scenes" :key="scene.id" class="asset-item asset-item-left-right">
                   <div class="asset-info">
                     <div class="asset-name">
-                      <span>{{ scene.location }}</span>
+                      <span style="display:inline-flex;align-items:center;gap:4px;min-width:0">
+                        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ scene.location }}</span>
+                        <el-tag size="small" effect="plain" :type="String((sceneUseQuadGrid ? scene.polished_prompt : scene.polished_prompt_single) || '').trim() ? 'success' : 'info'" style="flex-shrink:0;padding:0 5px;font-size:11px;height:18px;line-height:18px">{{ String((sceneUseQuadGrid ? scene.polished_prompt : scene.polished_prompt_single) || '').trim() ? '提示词就绪' : '待生提示词' }}</el-tag>
+                      </span>
                       <el-button type="danger" text size="small" class="btn-delete-icon" title="删除" @click="onDeleteScene(scene)">
                         <el-icon><Delete /></el-icon>
                       </el-button>
@@ -904,14 +1208,25 @@
           <template v-if="storyboards.length > 0">
             <div class="sb-batch-right">
               <el-button
+                type="primary"
+                plain
+                size="large"
+                :loading="batchSbPromptRunning"
+                :disabled="!currentEpisodeId || batchSbPromptRunning || batchAllPromptsRunning || batchImageRunning || batchVideoRunning || pipelineRunning || storyboardGenerating || universalOmniPolishRunning"
+                @click="startBatchStoryboardPromptGeneration()"
+              >
+                批量生成分镜提示词
+              </el-button>
+              <el-button v-if="batchSbPromptRunning" size="large" type="danger" plain @click="batchSbPromptStopping = true">停止提示词</el-button>
+              <el-button
                 type="success"
                 plain
                 size="large"
                 :loading="batchImageRunning"
-                :disabled="!currentEpisodeId || batchImageRunning || batchVideoRunning || pipelineRunning || storyboardGenerating || universalOmniPolishRunning"
-                @click="startBatchImageGeneration"
+                :disabled="!currentEpisodeId || batchImageRunning || batchAllImagesRunning || batchVideoRunning || pipelineRunning || storyboardGenerating || universalOmniPolishRunning"
+                @click="startBatchImageGeneration()"
               >
-                批量生成分镜图
+                {{ storyboardUseFirstLastFrame ? '一键生成全部首尾帧' : '批量生成分镜图' }}
               </el-button>
               <el-button
                 type="warning"
@@ -950,10 +1265,16 @@
           </template>
         </div>
         <!-- 批量生成进度 -->
-        <div v-if="batchImageRunning || batchVideoRunning || batchImageErrors.length || batchVideoErrors.length" class="batch-status">
+        <div v-if="batchSbPromptRunning || batchSbPromptErrors.length || batchImageRunning || batchVideoRunning || batchImageErrors.length || batchVideoErrors.length" class="batch-status">
+          <div v-if="batchSbPromptRunning" class="batch-progress">
+            <el-icon class="is-loading"><Loading /></el-icon>
+            <span>批量生成分镜提示词：{{ batchSbPromptProgress.current }}/{{ batchSbPromptProgress.total }}</span>
+            <span v-if="batchSbPromptProgress.failed > 0" class="batch-failed">{{ batchSbPromptProgress.failed }} 条失败</span>
+            <span v-if="batchSbPromptStopping" class="batch-stopping">（正在停止...）</span>
+          </div>
           <div v-if="batchImageRunning" class="batch-progress">
             <el-icon class="is-loading"><Loading /></el-icon>
-            <span>批量生成分镜图：{{ batchImageProgress.current }}/{{ batchImageProgress.total }}</span>
+            <span>{{ storyboardUseFirstLastFrame ? '一键生成全部首尾帧' : '批量生成分镜图' }}：{{ batchImageProgress.current }}/{{ batchImageProgress.total }}</span>
             <span v-if="batchImageProgress.failed > 0" class="batch-failed">{{ batchImageProgress.failed }} 条失败</span>
             <span v-if="batchImageStopping" class="batch-stopping">（正在停止...）</span>
           </div>
@@ -962,6 +1283,10 @@
             <span>批量生成分镜视频：{{ batchVideoProgress.current }}/{{ batchVideoProgress.total }}</span>
             <span v-if="batchVideoProgress.failed > 0" class="batch-failed">{{ batchVideoProgress.failed }} 条失败</span>
             <span v-if="batchVideoStopping" class="batch-stopping">（正在停止...）</span>
+          </div>
+          <div v-if="batchSbPromptErrors.length > 0" class="batch-error-log">
+            <div class="batch-error-title">分镜提示词生成失败记录：</div>
+            <div v-for="(e, i) in batchSbPromptErrors" :key="i" class="batch-error-line">{{ e }}</div>
           </div>
           <div v-if="batchImageErrors.length > 0" class="batch-error-log">
             <div class="batch-error-title">分镜图生成失败记录：</div>
@@ -1183,9 +1508,10 @@
               <div v-if="!storyboardUseFirstLastFrame" class="sb-prompt-label">
                 <span class="sb-dot"></span>
                 <span>图片提示词</span>
+                <el-tag v-if="String(sb.polished_prompt || '').trim()" size="small" effect="plain" type="success" style="margin-left:6px;padding:0 5px;font-size:11px;height:18px;line-height:18px">已润色</el-tag>
               </div>
               <div v-if="!storyboardUseFirstLastFrame" class="sb-prompt-row">
-                <span class="sb-prompt-text">{{ sb.image_prompt || '暂无图片提示词' }}</span>
+                <span class="sb-prompt-text">{{ sb.polished_prompt || sb.image_prompt || '暂无图片提示词' }}</span>
                 <el-button size="small" link type="primary" @click="onOpenSbPromptDialog(sb)">编辑</el-button>
               </div>
               <template v-if="storyboardIncludeNarration || (sbNarration[sb.id] || '').trim() || (sb.narration || '').trim()">
@@ -1765,18 +2091,44 @@
             </div>
           </div>
         </el-form-item>
-        <el-form-item v-if="editCharacterForm.image_candidate" label="本地候选">
-          <div class="asset-cover-wrap">
-            <img :src="assetImageUrl(editCharacterForm.image_candidate)" class="ref-preview-img" @click="openImagePreview(assetImageUrl(editCharacterForm.image_candidate))" />
-            <div class="asset-candidate-actions">
-              <span>候选 #{{ editCharacterForm.image_candidate.id }}，未选用</span>
-              <el-button text size="small" @click="openImagePreview(assetImageUrl(editCharacterForm.image_candidate))">预览</el-button>
-              <el-button type="primary" size="small" :loading="selectingAssetCandidateId === editCharacterForm.image_candidate.id" @click="selectAssetCandidate(editCharacterForm)">选用</el-button>
+        <el-form-item v-if="(editCharacterForm.image_candidates?.length || 0) > 1 || editCharacterForm.image_candidate" label="备选卡池">
+          <div class="dialog-candidate-grid">
+            <div
+              v-for="cand in (editCharacterForm.image_candidates || [])"
+              :key="'dlg-sfw-' + cand.id"
+              class="dialog-cand-card"
+              :class="{ 'is-selected': cand.is_selected }"
+            >
+              <img
+                :src="assetImageUrl(cand)"
+                class="dialog-cand-img"
+                title="点击放大预览"
+                @click="openImagePreview(assetImageUrl(cand))"
+              />
+              <div class="dialog-cand-seed" :title="`Seed: ${cand.seed ?? '未知'}`">Seed {{ cand.seed ?? '-' }}</div>
+              <div class="dialog-cand-actions">
+                <el-button
+                  :type="cand.is_selected ? 'success' : 'primary'"
+                  size="small"
+                  :disabled="cand.is_selected || selectingAssetCandidateId === cand.id"
+                  @click="selectCharacterCandidate(editCharacterForm, cand, 'sfw')"
+                >{{ cand.is_selected ? '当前主图' : '选用' }}</el-button>
+                <el-button
+                  v-if="!cand.is_selected"
+                  type="danger"
+                  text
+                  size="small"
+                  @click="deleteCharacterCandidate(editCharacterForm, cand)"
+                >删除</el-button>
+              </div>
             </div>
           </div>
         </el-form-item>
         <el-form-item label="名称" required>
           <el-input v-model="editCharacterForm.name" placeholder="角色名称" />
+        </el-form-item>
+        <el-form-item label="别名/称呼">
+          <el-input v-model="editCharacterForm.aliasesText" placeholder="多个称呼用逗号或顿号分隔（如：皮皮、阿皮），用于全剧角色匹配与分集关联" />
         </el-form-item>
         <el-form-item label="身份/定位">
           <el-select v-model="editCharacterForm.role" placeholder="请选择角色类型" style="width:200px">
@@ -1785,11 +2137,125 @@
             <el-option value="minor" label="次要角色" />
           </el-select>
         </el-form-item>
+        <el-form-item label="多Seed抽卡">
+          <el-checkbox
+            :model-value="isMultiSeedEnabled(editCharacterForm)"
+            @change="(val) => { editCharacterForm.multi_seed = val ? 1 : 0 }"
+          >
+            一次生成 {{ MULTI_SEED_COUNT }} 张不同 Seed 备选图（主角默认开启，其他角色可按需勾选）
+          </el-checkbox>
+        </el-form-item>
         <el-form-item label="外貌描述">
           <el-input v-model="editCharacterForm.appearance" type="textarea" :autosize="{ minRows: 4, maxRows: 10 }" placeholder="用于 AI 生成图像的外貌描述，尽量详细" />
         </el-form-item>
         <el-form-item label="简介">
           <el-input v-model="editCharacterForm.description" type="textarea" :autosize="{ minRows: 3, maxRows: 8 }" placeholder="角色背景简介，供剧本生成参考" />
+        </el-form-item>
+        <el-form-item label="NSFW 等级">
+          <div style="width:100%">
+            <el-select v-model="editCharacterForm.nsfw_level" style="width:240px">
+              <el-option value="none" label="none · 无成人内容" />
+              <el-option value="suggestive" label="suggestive · 暗示 / 情欲张力" />
+              <el-option value="explicit" label="explicit · 露骨性内容" />
+            </el-select>
+            <div style="font-size:12px;color:#909399;margin-top:4px">18+ 模式下自动判定；suggestive / explicit 角色会绑定独立 NSFW 提示词与 NSFW 角色图（默认毛玻璃隐藏）。</div>
+          </div>
+        </el-form-item>
+        <el-form-item label="成人档案">
+          <el-input
+            v-model="editCharacterForm.adult_profile"
+            type="textarea"
+            :autosize="{ minRows: 4, maxRows: 12 }"
+            :disabled="(editCharacterForm.nsfw_level || 'none') === 'none'"
+            placeholder="nsfw_level 为 suggestive/explicit 时由角色提取自动生成；记录成年体型与性征、情欲反应与敏感点、服装/裸露状态、关系与叙事边界"
+          />
+        </el-form-item>
+        <el-form-item v-if="editCharacterForm.id && isNsfwEligible(editCharacterForm)" label="NSFW 绑定图">
+          <div style="width:100%">
+            <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">
+              <span style="font-size:12px;color:#909399">与当前角色 SFW 主图一对一绑定；默认毛玻璃隐藏，可单独切换显示</span>
+              <el-button
+                v-if="nsfwPreviewUrl(editCharacterForm)"
+                size="small"
+                @click="toggleNsfwReveal('dialog-' + editCharacterForm.id)"
+              >{{ isNsfwRevealed('dialog-' + editCharacterForm.id) ? '模糊隐藏' : '显示 NSFW 图' }}</el-button>
+            </div>
+            <div
+              v-if="nsfwPreviewUrl(editCharacterForm)"
+              class="dialog-nsfw-preview"
+              @click="isNsfwRevealed('dialog-' + editCharacterForm.id) ? openImagePreview(nsfwPreviewUrl(editCharacterForm)) : toggleNsfwReveal('dialog-' + editCharacterForm.id)"
+            >
+              <img
+                :src="nsfwPreviewUrl(editCharacterForm)"
+                class="dialog-nsfw-img"
+                :class="{ 'nsfw-blurred': !isNsfwRevealed('dialog-' + editCharacterForm.id) }"
+                alt=""
+              />
+              <div
+                v-if="!isNsfwRevealed('dialog-' + editCharacterForm.id)"
+                class="nsfw-blur-mask"
+                @click.stop="toggleNsfwReveal('dialog-' + editCharacterForm.id)"
+              >
+                <span class="nsfw-mask-text">NSFW · 点击显示</span>
+              </div>
+              <button
+                v-else
+                type="button"
+                class="nsfw-hide-pill"
+                @click.stop="toggleNsfwReveal('dialog-' + editCharacterForm.id)"
+              >隐藏</button>
+            </div>
+            <div v-else style="font-size:12px;color:#909399">尚未生成或上传绑定 NSFW 角色图</div>
+            <div v-if="(editCharacterForm.nsfw_image_candidates?.length || 0) > 1 || editCharacterForm.nsfw_image_candidate" class="dialog-candidate-grid" style="margin-top:10px">
+              <div
+                v-for="cand in (editCharacterForm.nsfw_image_candidates || [])"
+                :key="'dlg-nsfw-' + cand.id"
+                class="dialog-cand-card dialog-cand-card--nsfw"
+                :class="{ 'is-selected': cand.is_selected }"
+              >
+                <div
+                  class="dialog-cand-nsfw-wrap"
+                  @click="isNsfwRevealed('dlg-cand-' + cand.id) ? openImagePreview(assetImageUrl(cand)) : toggleNsfwReveal('dlg-cand-' + cand.id)"
+                >
+                  <img
+                    :src="assetImageUrl(cand)"
+                    class="dialog-cand-img"
+                    :class="{ 'nsfw-blurred': !isNsfwRevealed('dlg-cand-' + cand.id) }"
+                    alt=""
+                  />
+                  <div
+                    v-if="!isNsfwRevealed('dlg-cand-' + cand.id)"
+                    class="nsfw-blur-mask"
+                    @click.stop="toggleNsfwReveal('dlg-cand-' + cand.id)"
+                  >
+                    <span class="nsfw-mask-text">点击显示</span>
+                  </div>
+                  <button
+                    v-else
+                    type="button"
+                    class="nsfw-hide-pill"
+                    @click.stop="toggleNsfwReveal('dlg-cand-' + cand.id)"
+                  >隐</button>
+                </div>
+                <div class="dialog-cand-seed" :title="`Seed: ${cand.seed ?? '未知'}`">Seed {{ cand.seed ?? '-' }}</div>
+                <div class="dialog-cand-actions">
+                  <el-button
+                    :type="cand.is_selected ? 'success' : 'warning'"
+                    size="small"
+                    :disabled="cand.is_selected || selectingAssetCandidateId === cand.id"
+                    @click="selectCharacterCandidate(editCharacterForm, cand, 'nsfw')"
+                  >{{ cand.is_selected ? '当前主图' : '选用' }}</el-button>
+                  <el-button
+                    v-if="!cand.is_selected"
+                    type="danger"
+                    text
+                    size="small"
+                    @click="deleteCharacterCandidate(editCharacterForm, cand)"
+                  >删除</el-button>
+                </div>
+              </div>
+            </div>
+          </div>
         </el-form-item>
         <el-form-item v-if="editCharacterForm.id">
           <template #label>
@@ -1797,11 +2263,11 @@
           </template>
           <div style="width:100%">
             <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">
-              <span style="font-size:12px;color:#909399">AI 润色后的最终提示词，生成四视图图片时直接使用；可手动修改</span>
+              <span style="font-size:12px;color:#909399">AI 润色后的最终 SFW 提示词，生成常规四视图图片时直接使用；可手动修改</span>
               <el-button
                 size="small"
                 :loading="editCharacterPromptGenerating"
-                @click="doGenerateCharacterPrompt"
+                @click="doGenerateCharacterPrompt('sfw')"
               >重新生成提示词</el-button>
             </div>
             <el-input
@@ -1810,6 +2276,31 @@
               :autosize="{ minRows: 5, maxRows: 16 }"
               :placeholder="editCharacterPromptGenerating ? 'AI 正在生成提示词，请稍候…' : '点击「重新生成提示词」由 AI 自动生成，或直接在此输入'"
               :disabled="editCharacterPromptGenerating"
+              style="font-size:12px"
+            />
+          </div>
+        </el-form-item>
+        <el-form-item v-if="editCharacterForm.id && isNsfwEligible(editCharacterForm)">
+          <template #label>
+            <span style="font-size:12px;line-height:1.4;white-space:normal;word-break:break-all;display:inline-block;width:90px">NSFW 提示词</span>
+          </template>
+          <div style="width:100%">
+            <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">
+              <span style="font-size:12px;color:#909399">基于 SFW 基准提示词与成人档案生成（若 SFW 为空会自动先生成 SFW）；可手动修改</span>
+              <el-button
+                size="small"
+                type="warning"
+                plain
+                :loading="editCharacterNsfwPromptGenerating"
+                @click="doGenerateCharacterNsfwPrompt"
+              >重新生成 NSFW 提示词</el-button>
+            </div>
+            <el-input
+              v-model="editCharacterForm.polished_prompt_nsfw"
+              type="textarea"
+              :autosize="{ minRows: 5, maxRows: 16 }"
+              :placeholder="editCharacterNsfwPromptGenerating ? 'AI 正在基于 SFW 基准生成 NSFW 提示词，请稍候…' : '点击「重新生成 NSFW 提示词」由 AI 自动生成，或直接在此输入'"
+              :disabled="editCharacterNsfwPromptGenerating"
               style="font-size:12px"
             />
           </div>
@@ -2661,10 +3152,13 @@
         <div class="novel-import-options" style="margin-top:12px;display:flex;align-items:center;gap:12px;flex-wrap:wrap">
           <div style="display:flex;align-items:center;gap:6px;font-size:13px">
             <span>最多导入集数：</span>
-            <el-input-number v-model="novelMaxChapters" :min="1" :max="20" size="small" style="width:100px" />
+            <el-input-number v-model="novelMaxChapters" :min="1" :max="500" size="small" style="width:100px" />
           </div>
           <el-checkbox v-model="novelAiSummarize" size="small">AI 转换为剧本格式（会消耗 Token）</el-checkbox>
         </div>
+        <p v-if="novelAiSummarize" style="color:#d97706;font-size:12px;margin:8px 0 0;line-height:1.5">
+          提示：AI 改写后的剧本将写入正文并作为角色/分镜生成输入，完整原文仅备份在 source_content；若需基于完整原文提取，请取消勾选。
+        </p>
       </div>
       <template #footer>
         <el-button @click="showNovelImport = false">取消</el-button>
@@ -2721,7 +3215,8 @@ import { sceneLibraryAPI } from '@/api/sceneLibrary'
 import { propLibraryAPI } from '@/api/propLibrary'
 import { generationSettingsAPI } from '@/api/prompts'
 import { parseScriptIntoEpisodes, episodesListToPlainScript } from '@/utils/scriptEpisodes'
-import { canUseUniversalOmniVideoApi } from '@/utils/videoOmniSupport'
+import { resolveEpisodeScriptText } from '@/utils/episodeScriptText'
+import { canUseUniversalOmniVideoApi, videoModelNameFromAiConfig } from '@/utils/videoOmniSupport'
 import { exportStoryboardSheet } from '@/utils/exportStoryboardSheet'
 import StylePickerButton from '@/components/StylePickerButton.vue'
 import AIConfigContent from '@/components/AIConfigContent.vue'
@@ -2881,6 +3376,10 @@ const videoWatermarkText = ref('')
 
 const dramaId = computed(() => store.dramaId)
 const characters = computed(() => store.characters)
+// 角色卡片区默认展示全剧角色，便于先整本完成全部 SFW/NSFW 提示词与角色图；可随时切换为“本集出场”
+const characterScopeMode = ref('all')
+const allDramaCharacters = computed(() => (store.drama?.characters?.length ? store.drama.characters : store.characters) ?? [])
+const displayedCharacters = computed(() => (characterScopeMode.value === 'all' ? allDramaCharacters.value : characters.value))
 const scenes = computed(() => store.scenes)
 const props = computed(() => store.props)
 const storyboards = computed(() => store.storyboards)
@@ -2927,6 +3426,32 @@ const pipelineCountdownMsg = ref('')  // 倒计时说明文字
 const pipelineConcurrency = ref(3)
 const pipelineVideoConcurrency = ref(3)
 const pipelineActiveTasks = reactive(new Set())
+// 组件卸载生命周期管理：统一停止并清理轮询定时器，避免切出页面后泄漏请求
+let isUnmounted = false
+const activeTimeouts = new Set()
+const activeIntervals = new Set()
+function trackTimeout(fn, delay) {
+  if (isUnmounted) return null
+  const id = setTimeout(() => {
+    activeTimeouts.delete(id)
+    if (!isUnmounted) fn()
+  }, delay)
+  activeTimeouts.add(id)
+  return id
+}
+function trackInterval(fn, delay) {
+  if (isUnmounted) return null
+  const id = setInterval(() => {
+    if (!isUnmounted) fn()
+  }, delay)
+  activeIntervals.add(id)
+  return id
+}
+function untrackInterval(id) {
+  if (id == null) return
+  clearInterval(id)
+  activeIntervals.delete(id)
+}
 
 async function loadPipelineConcurrency() {
   try {
@@ -2975,23 +3500,27 @@ async function runConcurrently(items, concurrency, fn, options = {}) {
 const {
   showEditCharacter, editCharacterForm, editCharacterSaving, editCharacterPromptGenerating,
   extractingCharAppearance, extractingAnchors, addCharRefImage, addCharRefFileInput,
-  charactersGenerating, generatingCharIds, sd2CertifyingId, showCharSd2Cert, charSd2CertPayload,
+  charactersGenerating, charactersWholeGenerating, generatingCharIds, sd2CertifyingId, showCharSd2Cert, charSd2CertPayload,
   sd2VoiceUploadingId,
   showCharLibrary, charLibraryList, charLibraryLoading, charLibraryPage, charLibraryPageSize,
   charLibraryTotal, charLibraryKeyword, charLibraryTab,
   dramaAllCharList, dramaAllCharLoading, dramaAllCharPage, dramaAllCharPageSize, dramaAllCharTotal, dramaAllCharKeyword,
   showEditCharLibrary, editCharLibraryForm,
   editCharLibrarySaving, addingCharToLibraryId, addingCharToMaterialId, addingCharFromLibraryId,
-  charRoleLabel, onGenerateCharacters: onGenerateCharactersRaw, openAddCharacter, stopCharacterPromptPoll, editCharacter,
-  saveCharRefImageIfAny, submitEditCharacter, doGenerateCharacterPrompt, doExtractCharFromImage,
-  extractIdentityAnchors, clearCharRefImage, onCloseCharDialog, onDeleteCharacter, onGenerateCharacterImage, onSd2CertifyCharacter, onSd2CertifyRefresh, sd2ActionLabel, onSd2PrimaryAction, openCharSd2CertDialog,
+  charRoleLabel, charNsfwLabel, onGenerateCharacters: onGenerateCharactersRaw, openAddCharacter, stopCharacterPromptPoll, editCharacter,
+  saveCharRefImageIfAny, submitEditCharacter, doGenerateCharacterPrompt, doGenerateCharacterNsfwPrompt, editCharacterNsfwPromptGenerating, doExtractCharFromImage,
+  extractIdentityAnchors, clearCharRefImage, onCloseCharDialog, onDeleteCharacter, onGenerateCharacterImage, onGenerateCharacterNsfwImage, generatingCharNsfwIds, onSd2CertifyCharacter, onSd2CertifyRefresh, sd2ActionLabel, onSd2PrimaryAction, openCharSd2CertDialog,
   onSd2VoicePrimaryAction, onSd2VoiceReplace, sd2VoiceActionLabel, playSd2Voice,
   loadCharLibraryList, debouncedLoadCharLibrary, loadDramaAllCharList, debouncedLoadDramaAllCharList,
   onCharLibraryDialogOpen, onCharLibraryTabChange, isCharAddToEpisodeLoading,
   openEditCharLibrary, submitEditCharLibrary,
   onDeleteCharLibrary, onAddCharacterToLibrary, onAddCharacterToMaterialLibrary,
   onAddCharFromLibrary, onAddDramaCharToEpisode,
-} = useCharacters({ store, dramaId, currentEpisodeId, getSelectedStyle, loadDrama, pollTask, pollUntilResourceHasImage, hasAssetImage })
+  batchCharPromptRunning, batchCharPromptStopping, batchCharPromptProgress, onBatchGenerateCharacterPrompts,
+  batchCharImageRunning, batchCharImageStopping, batchCharImageProgress, onBatchGenerateAllCharacterImages,
+  MULTI_SEED_COUNT, isMultiSeedEnabled, onToggleCharMultiSeed, multiSeedSavingIds, charDrawProgress, charNsfwDrawProgress, stopCharDraw,
+  isNsfwEligible, hasNsfwImage, nsfwPreviewUrl, isNsfwRevealed, toggleNsfwReveal,
+} = useCharacters({ store, dramaId, currentEpisodeId, getSelectedStyle, getSkipAiOnImageGen: () => skipAiOnImageGen.value, loadDrama, pollTask, pollUntilResourceHasImage, hasAssetImage })
 
 // ── Composable: Props ──────────────────────────────────
 const {
@@ -3014,6 +3543,8 @@ const {
   onDeletePropLibrary, onAddPropToLibrary, onAddPropToMaterialLibrary,
   onAddPropFromLibrary, onAddDramaPropToEpisode,
   doExtractFromRef2,
+  batchPropPromptRunning, batchPropPromptStopping, batchPropPromptProgress, onBatchGeneratePropPrompts,
+  batchPropImageRunning, batchPropImageStopping, batchPropImageProgress, onBatchGenerateAllPropImages,
 } = usePropsComposable({ store, dramaId, currentEpisodeId, getSelectedStyle, loadDrama, pollTask, pollUntilResourceHasImage, hasAssetImage })
 
 // ── Composable: Scenes ─────────────────────────────────
@@ -3035,14 +3566,20 @@ const {
   openEditSceneLibrary, submitEditSceneLibrary,
   onDeleteSceneLibrary, onAddSceneToLibrary, onAddSceneToMaterialLibrary,
   onAddSceneFromLibrary, onAddDramaSceneToEpisode,
-} = useScenes({ store, dramaId, currentEpisodeId, getSelectedStyle, scriptLanguage, loadDrama, pollTask, pollUntilResourceHasImage, hasAssetImage, dramaAPI })
+  batchScenePromptRunning, batchScenePromptStopping, batchScenePromptProgress, onBatchGenerateScenePrompts,
+  batchSceneImageRunning, batchSceneImageStopping, batchSceneImageProgress, onBatchGenerateAllSceneImages,
+} = useScenes({ store, dramaId, currentEpisodeId, getSelectedStyle, getSkipAiOnImageGen: () => skipAiOnImageGen.value, getSceneUseQuadGrid: () => sceneUseQuadGrid.value, scriptLanguage, loadDrama, pollTask, pollUntilResourceHasImage, hasAssetImage, dramaAPI })
 
 async function onGenerateCharacters() {
   trackFilmCreateAction('generate_characters_click')
-  const beforeCount = (store.currentEpisode?.characters || []).length
+  const beforeCount = (store.drama?.characters || store.currentEpisode?.characters || []).length
   try {
-    await onGenerateCharactersRaw()
-    const afterCount = (store.currentEpisode?.characters || []).length
+    const ok = await onGenerateCharactersRaw()
+    if (ok === false) {
+      trackFilmCreateAction('generate_characters_failed', { extra: { message: 'extraction task failed or timed out' } })
+      return
+    }
+    const afterCount = (store.drama?.characters || store.currentEpisode?.characters || []).length
     trackFilmCreateAction('generate_characters_complete', {
       extra: { before_count: beforeCount, after_count: afterCount },
     })
@@ -3307,6 +3844,22 @@ const videoParamsTarget = ref(null)
 const videoParamsSaving = ref(false)
 const splitByAudioLoading = ref(false)
 const batchImageErrors = ref([])
+// 串行显存护栏：默认开启生图跳过文字 AI，避免唤醒已 Unload 的本地 Strata
+const skipAiOnImageGen = ref(typeof localStorage === 'undefined' ? true : localStorage.getItem('lmd_skip_ai_on_image_gen') !== '0')
+function onSkipAiOnImageGenChange(val) {
+  try { localStorage.setItem('lmd_skip_ai_on_image_gen', val ? '1' : '0') } catch (_) {}
+}
+// 批量生成分镜提示词 / 全部提示词
+const batchSbPromptRunning = ref(false)
+const batchSbPromptStopping = ref(false)
+const batchSbPromptProgress = ref({ current: 0, total: 0, failed: 0 })
+const batchSbPromptErrors = ref([])
+const batchAllPromptsRunning = ref(false)
+const batchAllPromptsStopping = ref(false)
+const batchAllPromptsStage = ref('')
+const batchAllImagesRunning = ref(false)
+const batchAllImagesStopping = ref(false)
+const batchAllImagesStage = ref('')
 // 批量生成分镜视频
 const batchVideoRunning = ref(false)
 const batchVideoStopping = ref(false)
@@ -3658,22 +4211,77 @@ function assetPreviewUrl(item) {
   return assetImageUrl(item) || assetImageUrl(item?.image_candidate)
 }
 const selectingAssetCandidateId = ref(null)
-async function selectAssetCandidate(item) {
-  const id = item?.image_candidate?.id
+async function selectAssetCandidate(item, target = 'sfw') {
+  const isNsfw = target === 'nsfw'
+  const cand = isNsfw ? item?.nsfw_image_candidate : item?.image_candidate
+  const id = cand?.id
   if (!id || selectingAssetCandidateId.value != null) return
   selectingAssetCandidateId.value = id
   try {
-    await imagesAPI.select(id)
-    item.image_url = item.image_candidate.image_url || ''
-    item.local_path = item.image_candidate.local_path || ''
-    item.image_candidate = null
+    await imagesAPI.select(id, isNsfw ? { target: 'nsfw' } : {})
+    if (isNsfw) {
+      item.nsfw_image_url = cand.image_url || ''
+      item.nsfw_local_path = cand.local_path || ''
+      item.nsfw_image_candidate = null
+    } else {
+      item.image_url = cand.image_url || ''
+      item.local_path = cand.local_path || ''
+      item.image_candidate = null
+    }
     await loadDrama()
-    ElMessage.success('候选已选用')
+    ElMessage.success(isNsfw ? 'NSFW 候选已选用' : '候选已选用')
   } catch (e) {
     ElMessage.error(e.message || '选用失败')
   } finally {
     selectingAssetCandidateId.value = null
   }
+}
+function syncEditCharDialogFromStore(charId) {
+  if (!editCharacterForm.value || Number(editCharacterForm.value.id) !== Number(charId)) return
+  const list = store.drama?.characters ?? store.currentEpisode?.characters ?? []
+  const fresh = list.find((c) => Number(c.id) === Number(charId))
+  if (!fresh) return
+  editCharacterForm.value.image_url = fresh.image_url || ''
+  editCharacterForm.value.local_path = fresh.local_path || ''
+  editCharacterForm.value.image_candidate = fresh.image_candidate || null
+  editCharacterForm.value.image_candidates = fresh.image_candidates || []
+  editCharacterForm.value.nsfw_image_url = fresh.nsfw_image_url || ''
+  editCharacterForm.value.nsfw_local_path = fresh.nsfw_local_path || ''
+  editCharacterForm.value.nsfw_image_candidate = fresh.nsfw_image_candidate || null
+  editCharacterForm.value.nsfw_image_candidates = fresh.nsfw_image_candidates || []
+}
+async function selectCharacterCandidate(char, cand, target = 'sfw') {
+  const id = cand?.id
+  if (!id || selectingAssetCandidateId.value != null) return
+  const isNsfw = target === 'nsfw'
+  selectingAssetCandidateId.value = id
+  try {
+    await imagesAPI.select(id, isNsfw ? { target: 'nsfw' } : {})
+    await loadDrama()
+    syncEditCharDialogFromStore(char.id)
+    ElMessage.success(isNsfw ? '已切换 NSFW 主图' : '已切换角色主图')
+  } catch (e) {
+    ElMessage.error(e.message || '选用失败')
+  } finally {
+    selectingAssetCandidateId.value = null
+  }
+}
+async function deleteCharacterCandidate(char, cand) {
+  if (!cand?.id || cand.is_selected) return
+  try {
+    await imagesAPI.delete(cand.id)
+    await loadDrama()
+    syncEditCharDialogFromStore(char.id)
+    ElMessage.success('已删除该候选图')
+  } catch (e) {
+    ElMessage.error(e.message || '删除失败')
+  }
+}
+function getExtraImagesNotInCandidates(char) {
+  const poolSet = new Set(
+    (char?.image_candidates || []).flatMap((c) => [c.local_path, c.image_url].filter(Boolean))
+  )
+  return parseExtraImages(char).filter((p) => !poolSet.has(p))
 }
 function getSelectedStyle() {
   return getSelectedStylePrompt()
@@ -3753,6 +4361,17 @@ function getSbFirstImage(storyboardId) {
 
   const typed = images.find((i) => i.frame_type === 'storyboard_first')
   if (typed) return typed
+  // 兼容历史 frame_type 为空或简写为 first 的记录，避免误把尾帧显示为首帧
+  const fallbackFirst = images.find((i) => !i.frame_type || i.frame_type === 'first' || i.frame_type === 'first_frame')
+  if (fallbackFirst) return fallbackFirst
+  if (sb?.local_path || sb?.image_url) {
+    return {
+      id: sb.first_frame_image_id,
+      image_url: sb.image_url,
+      local_path: sb.local_path,
+      frame_type: 'storyboard_first',
+    }
+  }
   // 不再回退到 images[0]，避免把尾帧图片误显示为首帧
   return null
 }
@@ -4262,11 +4881,14 @@ async function getCachedFramePromptFromDb(sbId, slot) {
 /**
  * 首尾帧模式：优先走 framePromptService（专用系统提示词 + 文本 AI），失败则回退字段拼接。
  */
-async function ensureProfessionalFramePrompt(sb, slot, { forceRegenerate = false } = {}) {
+async function ensureProfessionalFramePrompt(sb, slot, { forceRegenerate = false, allowAiGenerate = true } = {}) {
   const frameType = slot === 'last' ? 'last' : 'first'
   if (!forceRegenerate) {
     const cached = await getCachedFramePromptFromDb(sb.id, slot)
     if (cached) return cached
+  }
+  if (!allowAiGenerate) {
+    return slot === 'last' ? buildLastFrameImagePrompt(sb.id) : buildFirstFrameImagePrompt(sb.id)
   }
   try {
     const genRes = await storyboardsAPI.generateFramePrompt(sb.id, { frame_type: frameType })
@@ -4371,7 +4993,7 @@ async function onGenerateSbFrameImage(sb, slot) {
     let prompt = ''
     if (storyboardUseFirstLastFrame.value) {
       // 须在 update(character_ids) 之前读取缓存：后端在角色未变时保留 frame_prompts，但先读可避免旧版误删
-      prompt = await ensureProfessionalFramePrompt(sb, isLast ? 'last' : 'first')
+      prompt = await ensureProfessionalFramePrompt(sb, isLast ? 'last' : 'first', { allowAiGenerate: !skipAiOnImageGen.value })
     } else if (isLast) {
       prompt = buildLastFrameImagePrompt(sb.id) || sbRow?.image_prompt || sbRow?.description || ''
     } else {
@@ -4405,6 +5027,7 @@ async function onGenerateSbFrameImage(sb, slot) {
       aspect_ratio: projectAspectRatio.value || '16:9',
       reference_images: refImagesForCreate,
       use_first_frame_layout_lock: isLast ? !!lastFrameUseFirstLayoutLock.value : undefined,
+      ...(skipAiOnImageGen.value ? { skip_ai_polish: true } : {}),
     })
     ElMessage.success(isLast ? '尾帧生成任务已提交' : '首帧生成任务已提交')
     if (res?.task_id) {
@@ -4487,6 +5110,7 @@ async function onGenerateSbImage(sb) {
       style: getSelectedStyle(),
       frame_type: gridMode.value !== 'single' ? gridMode.value : undefined,
       aspect_ratio: projectAspectRatio.value || '16:9',
+      ...(skipAiOnImageGen.value ? { skip_ai_polish: true } : {}),
     })
     ElMessage.success('分镜图生成任务已提交')
     if (res?.task_id) {
@@ -4494,9 +5118,12 @@ async function onGenerateSbImage(sb) {
       if (pollRes?.status === 'failed') {
         sb.errorMsg = pollRes.error || '生成失败'
       } else {
+        await loadDrama()
+        await loadSingleStoryboardMedia(sb.id)
         ElMessage.success('分镜图生成完成')
       }
     } else {
+      await loadDrama()
       await loadSingleStoryboardMedia(sb.id)
     }
   } catch (e) {
@@ -4667,7 +5294,7 @@ function onEpisodeSelect(epId) {
   const ep = list.find((e) => Number(e.id) === Number(epId))
   if (!ep) return
   store.setCurrentEpisode(ep)
-  store.setScriptContent(ep.script_content || '')
+  store.setScriptContent(resolveEpisodeScriptText(ep))
   scriptTitle.value = ep.title || '第' + (ep.episode_number || 0) + '集'
   syncStoryboardStateFromEpisode(ep)
   loadStoryboardMedia()
@@ -4711,7 +5338,7 @@ async function loadDrama() {
     }
     store.setCurrentEpisode(ep)
     if (ep) {
-      store.setScriptContent(ep.script_content || '')
+      store.setScriptContent(resolveEpisodeScriptText(ep))
       scriptTitle.value = ep.title || '第' + (ep.episode_number || 0) + '集'
       selectedEpisodeId.value = ep.id
     } else {
@@ -4921,7 +5548,7 @@ async function onRegenAffectedSbImages(assetKey, affectedBoards) {
         let frameTypeForCreate = undefined
         if (useFirstLast) {
           // 首尾帧模式下，关联资源触发的批量重新生成也必须走专业首帧提示词
-          prompt = await ensureProfessionalFramePrompt(sb, 'first')
+          prompt = await ensureProfessionalFramePrompt(sb, 'first', { allowAiGenerate: !skipAiOnImageGen.value })
           frameTypeForCreate = 'storyboard_first'
         }
         const res = await imagesAPI.create({
@@ -4931,6 +5558,7 @@ async function onRegenAffectedSbImages(assetKey, affectedBoards) {
           style: getSelectedStyle(),
           frame_type: frameTypeForCreate,
           aspect_ratio: projectAspectRatio.value || '16:9',
+          ...(skipAiOnImageGen.value ? { skip_ai_polish: true } : {}),
         })
         if (res?.task_id) {
           const pollRes = await new Promise((resolve) => {
@@ -4943,10 +5571,10 @@ async function onRegenAffectedSbImages(assetKey, affectedBoards) {
                 if (t.status === 'completed') { await loadSingleStoryboardMedia(sb.id); return resolve({ status: 'completed' }) }
                 if (t.status === 'failed') return resolve({ status: 'failed', error: t.error || '任务失败' })
               } catch (_) {}
-              if (attempts < maxAttempts) setTimeout(tick, 2000)
+              if (attempts < maxAttempts) trackTimeout(tick, 2000)
               else resolve({ status: 'timeout' })
             }
-            setTimeout(tick, 2000)
+            trackTimeout(tick, 2000)
           })
           if (pollRes?.status !== 'completed') failed++
         } else {
@@ -4979,13 +5607,16 @@ async function saveScriptToBackend(content) {
   const parsed = parseScriptIntoEpisodes(trimmed)
   const multiFromMarkers = parsed.split && parsed.episodes.length >= 2
   const toPayload = (list) =>
-    list.map((e, i) => ({
-      episode_number: i + 1,
-      title: (e.title && String(e.title).trim()) || '第' + (i + 1) + '集',
-      script_content: e.script_content ?? '',
-      description: null,
-      duration: 0,
-    }))
+    list.map((e, i) => {
+      const text = e.script_content ?? ''
+      return {
+        episode_number: i + 1,
+        title: (e.title && String(e.title).trim()) || '第' + (i + 1) + '集',
+        script_content: text,
+        description: text,
+        duration: 0,
+      }
+    })
 
   let dramaId = store.dramaId
   const curEp = store.currentEpisode
@@ -5005,13 +5636,15 @@ async function saveScriptToBackend(content) {
     dramaId = drama.id
     savedCurrentEpisodeNumber.value = 1
     const first = parsed.episodes[0] || { title: '', script_content: trimmed }
+    const firstText = first.script_content || trimmed
     const episodes = multiFromMarkers
       ? toPayload(parsed.episodes)
       : [
           {
             episode_number: 1,
             title: scriptTitle.value || first.title || '第1集',
-            script_content: first.script_content || trimmed,
+            script_content: firstText,
+            description: firstText,
           },
         ]
     await dramaAPI.saveEpisodes(dramaId, episodes)
@@ -5058,12 +5691,12 @@ async function saveScriptToBackend(content) {
         ? scriptTitle.value || singleTitle || '第' + num + '集'
         : ep.title || '',
       script_content: isCurrent ? (parsed.episodes.length === 1 && singleTitle ? singleBody : trimmed) : (ep.script_content || ''),
-      description: ep.description,
+      description: isCurrent ? (parsed.episodes.length === 1 && singleTitle ? singleBody : trimmed) : ep.description,
       duration: ep.duration,
     }
   })
   if (updated.length === 0) {
-    updated.push({ episode_number: 1, title: scriptTitle.value || '第1集', script_content: trimmed })
+    updated.push({ episode_number: 1, title: scriptTitle.value || '第1集', script_content: trimmed, description: trimmed })
   }
   await dramaAPI.saveEpisodes(dramaId, updated)
   if (storyInput.value?.trim()) {
@@ -5201,6 +5834,8 @@ async function onPickScriptFromDialog(sourceId) {
       script_content: ep.script_content ?? '',
       description: ep.description ?? null,
       duration: ep.duration ?? 0,
+      source_title: ep.source_title ?? null,
+      source_content: ep.source_content ?? null,
     }))
 
     if (!targetId) {
@@ -5314,15 +5949,22 @@ async function onImportNovel() {
         title: e.title,
         content: e.script_content,
         script: e.script_content,
+        source_title: e.title,
+        source_content: e.script_content,
       }))
     }
-    const toEpisodeRow = (ch, i) => ({
-      episode_number: i + 1,
-      title: (ch.title && String(ch.title).trim()) || '第' + (i + 1) + '集',
-      script_content: String(ch.script ?? ch.content ?? '').trimEnd(),
-      description: null,
-      duration: 0,
-    })
+    const toEpisodeRow = (ch, i) => {
+      const text = String(ch.script ?? ch.content ?? '').trimEnd()
+      return {
+        episode_number: i + 1,
+        title: (ch.title && String(ch.title).trim()) || '第' + (i + 1) + '集',
+        script_content: text,
+        description: text,
+        duration: 0,
+        source_title: ch.source_title ?? ch.title ?? null,
+        source_content: ch.source_content ?? null,
+      }
+    }
     const rows = chapters.map(toEpisodeRow)
     const plainScript = episodesListToPlainScript(
       rows.map((r) => ({ title: r.title, script_content: r.script_content }))
@@ -5435,7 +6077,7 @@ function findResource(type, id) {
 
 async function doUploadResourceImage(type, id, file) {
   if (!file || !type || id == null) return
-  const key = type === 'character' ? 'char-' : type === 'prop' ? 'prop-' : 'scene-'
+  const key = type === 'character' ? 'char-' : type === 'character_nsfw' ? 'char-nsfw-' : type === 'prop' ? 'prop-' : 'scene-'
   uploadingResourceId.value = key + id
   try {
     const res = await uploadAPI.uploadImage(file, { dramaId: dramaId.value })
@@ -5443,6 +6085,13 @@ async function doUploadResourceImage(type, id, file) {
     const uploadedLocalPath = data?.local_path || data?.path || null
     const url = data?.url || uploadedLocalPath
     if (!url) { ElMessage.error('上传未返回地址'); return }
+
+    if (type === 'character_nsfw') {
+      await characterAPI.putImage(id, { nsfw_image_url: url, nsfw_local_path: uploadedLocalPath ?? null })
+      await loadDrama()
+      ElMessage.success('NSFW 角色图已上传')
+      return
+    }
 
     const current = findResource(type, id)
     const hasPrimary = !!(current?.local_path || current?.image_url)
@@ -6878,7 +7527,7 @@ async function onGenerateStoryboard() {
   const meta = buildExtractTaskMeta(store, dramaId.value, epId, GEN_RESOURCE.GENERATE_STORYBOARD, 'AI生成分镜')
   genStore.markRunning(meta)
   // 生成期间每 2 秒刷新该集分镜列表，让已解析的分镜逐步出现（切集后仍更新原集缓存）
-  const refreshTimer = setInterval(() => refreshStoryboardsForEpisode(epId), 2000)
+  const refreshTimer = trackInterval(() => refreshStoryboardsForEpisode(epId), 2000)
   try {
     const res = await dramaAPI.generateStoryboard(epId, {
       model: undefined,
@@ -6918,7 +7567,7 @@ async function onGenerateStoryboard() {
     // HTTP 错误由 request 拦截器统一展示，此处仅处理拦截器未覆盖的异常
     if (!e.response) ElMessage.error(e.message || '生成失败')
   } finally {
-    clearInterval(refreshTimer)
+    untrackInterval(refreshTimer)
     genStore.markDone(meta)
   }
 }
@@ -6973,8 +7622,205 @@ async function onInsertStoryboardBefore(sb) {
   }
 }
 
-async function startBatchImageGeneration() {
-  if (!currentEpisodeId.value || batchImageRunning.value || pipelineRunning.value) return
+async function startBatchStoryboardPromptGeneration({ forceAll = false, silent = false } = {}) {
+  if (!currentEpisodeId.value || batchSbPromptRunning.value || pipelineRunning.value) return { ok: false, skipped: true }
+  const boards = (store.storyboards || []).filter((sb) => !isSbUniversalMode(sb.id))
+  if (boards.length === 0) {
+    if (!silent) ElMessage.info('当前没有可生成图片提示词的经典分镜')
+    return { ok: true, total: 0, failed: 0 }
+  }
+
+  const useFirstLast = !!storyboardUseFirstLastFrame.value
+  let tasks = []
+  if (useFirstLast) {
+    for (const sb of boards) {
+      let hasFirst = false
+      let hasLast = false
+      if (!forceAll) {
+        try {
+          const res = await storyboardsAPI.getFramePrompts(sb.id)
+          const fps = res?.frame_prompts || []
+          hasFirst = !!fps.find((r) => r.frame_type === 'first')?.prompt?.trim()
+          hasLast = !!fps.find((r) => r.frame_type === 'last')?.prompt?.trim()
+        } catch (_) {}
+      }
+      if (!hasFirst || forceAll) tasks.push({ sb, slot: 'first' })
+      if (!hasLast || forceAll) tasks.push({ sb, slot: 'last' })
+    }
+  } else {
+    tasks = (forceAll ? boards : boards.filter((sb) => !String(sb.polished_prompt || '').trim())).map((sb) => ({ sb, slot: null }))
+  }
+
+  if (tasks.length === 0 && !silent) {
+    try {
+      await ElMessageBox.confirm(
+        useFirstLast
+          ? `全部 ${boards.length} 个分镜的首尾帧提示词均已就绪，是否全部重新生成？`
+          : `全部 ${boards.length} 个分镜的提示词均已润色，是否全部重新生成？`,
+        '批量生成分镜提示词',
+        { confirmButtonText: '重新生成', cancelButtonText: '取消', type: 'info' }
+      )
+      tasks = useFirstLast
+        ? boards.flatMap((sb) => [{ sb, slot: 'first' }, { sb, slot: 'last' }])
+        : boards.map((sb) => ({ sb, slot: null }))
+      forceAll = true
+    } catch {
+      return { ok: true, cancelled: true, total: 0, failed: 0 }
+    }
+  }
+  if (tasks.length === 0) return { ok: true, total: 0, failed: 0 }
+
+  batchSbPromptErrors.value = []
+  batchSbPromptStopping.value = false
+  batchSbPromptRunning.value = true
+  batchSbPromptProgress.value = { current: 0, total: tasks.length, failed: 0 }
+  let current = 0
+  let failed = 0
+  try {
+    for (const item of tasks) {
+      if (batchSbPromptStopping.value) break
+      try {
+        if (useFirstLast) {
+          await ensureProfessionalFramePrompt(item.sb, item.slot, { forceRegenerate: forceAll, allowAiGenerate: true })
+        } else {
+          await storyboardsAPI.polishPrompt(item.sb.id, { sync_snapshot: true })
+        }
+      } catch (e) {
+        failed++
+        const label = item.slot ? `(${item.slot === 'first' ? '首帧' : '尾帧'})` : ''
+        batchSbPromptErrors.value.push(`#${item.sb.storyboard_number ?? item.sb.id}${label}: ${e.message || '生成失败'}`)
+      }
+      current++
+      batchSbPromptProgress.value = { current, total: tasks.length, failed }
+    }
+    await loadDrama()
+    if (!silent) {
+      if (batchSbPromptStopping.value) ElMessage.info('批量生成分镜提示词已停止')
+      else if (failed === 0) ElMessage.success(`分镜提示词生成完成（共 ${current} 项）`)
+      else ElMessage.warning(`分镜提示词完成 ${current - failed}/${tasks.length} 项，失败 ${failed} 项`)
+    }
+    return { ok: failed === 0, total: tasks.length, current, failed, stopped: batchSbPromptStopping.value }
+  } finally {
+    batchSbPromptRunning.value = false
+    batchSbPromptStopping.value = false
+  }
+}
+
+function stopBatchAllPrompts() {
+  batchAllPromptsStopping.value = true
+  batchCharPromptStopping.value = true
+  batchPropPromptStopping.value = true
+  batchScenePromptStopping.value = true
+  batchSbPromptStopping.value = true
+}
+
+async function startBatchAllPrompts() {
+  if (!dramaId.value || batchAllPromptsRunning.value || pipelineRunning.value) return
+  batchAllPromptsRunning.value = true
+  batchAllPromptsStopping.value = false
+  batchAllPromptsStage.value = ''
+  let totalFailed = 0
+  let totalDone = 0
+  try {
+    batchAllPromptsStage.value = '1/4 角色提示词'
+    const cRes = await onBatchGenerateCharacterPrompts({ silent: true })
+    totalFailed += cRes?.failed || 0
+    totalDone += cRes?.current || 0
+    if (batchAllPromptsStopping.value) return
+
+    batchAllPromptsStage.value = '2/4 道具提示词'
+    const pRes = await onBatchGeneratePropPrompts({ silent: true })
+    totalFailed += pRes?.failed || 0
+    totalDone += pRes?.current || 0
+    if (batchAllPromptsStopping.value) return
+
+    batchAllPromptsStage.value = '3/4 场景提示词'
+    const sRes = await onBatchGenerateScenePrompts(sceneUseQuadGrid.value, { silent: true })
+    totalFailed += sRes?.failed || 0
+    totalDone += sRes?.current || 0
+    if (batchAllPromptsStopping.value) return
+
+    if (currentEpisodeId.value && (store.storyboards || []).length > 0) {
+      batchAllPromptsStage.value = '4/4 分镜提示词'
+      const sbRes = await startBatchStoryboardPromptGeneration({ silent: true })
+      totalFailed += sbRes?.failed || 0
+      totalDone += sbRes?.current || 0
+    }
+    await loadDrama()
+    if (batchAllPromptsStopping.value) {
+      ElMessage.info('批量生成全部提示词已停止')
+    } else if (totalFailed === 0) {
+      ElMessage.success('全部提示词生成完成，现在可在 Strata 点击 Unload 释放显存，再进行批量或单个生图')
+    } else {
+      ElMessage.warning(`全部提示词执行完毕（处理 ${totalDone} 项，失败 ${totalFailed} 项），请检查失败记录`)
+    }
+  } finally {
+    batchAllPromptsRunning.value = false
+    batchAllPromptsStopping.value = false
+    batchAllPromptsStage.value = ''
+  }
+}
+
+function stopBatchAllImages() {
+  batchAllImagesStopping.value = true
+  batchCharImageStopping.value = true
+  batchPropImageStopping.value = true
+  batchSceneImageStopping.value = true
+  batchImageStopping.value = true
+}
+
+// 顶栏总控：严格串行排队 角色图 → 道具图 → 场景图 → 分镜/首尾帧，确保分镜拿到最新资产参考图
+async function startBatchAllImages() {
+  if (!dramaId.value || batchAllImagesRunning.value || pipelineRunning.value) return
+  batchAllImagesRunning.value = true
+  batchAllImagesStopping.value = false
+  batchAllImagesStage.value = ''
+  let totalFailed = 0
+  let totalDone = 0
+  try {
+    batchAllImagesStage.value = '1/4 角色图'
+    const cRes = await onBatchGenerateAllCharacterImages({ silent: true })
+    totalFailed += cRes?.failed || 0
+    totalDone += cRes?.current || 0
+    if (batchAllImagesStopping.value) return
+
+    batchAllImagesStage.value = '2/4 道具图'
+    const pRes = await onBatchGenerateAllPropImages(propUseQuadGrid.value, { silent: true })
+    totalFailed += pRes?.failed || 0
+    totalDone += pRes?.current || 0
+    if (batchAllImagesStopping.value) return
+
+    batchAllImagesStage.value = '3/4 场景图'
+    const sRes = await onBatchGenerateAllSceneImages(sceneUseQuadGrid.value, { silent: true })
+    totalFailed += sRes?.failed || 0
+    totalDone += sRes?.current || 0
+    if (batchAllImagesStopping.value) return
+
+    if (currentEpisodeId.value && (store.storyboards || []).length > 0) {
+      batchAllImagesStage.value = storyboardUseFirstLastFrame.value ? '4/4 首尾帧' : '4/4 分镜图'
+      const sbRes = await startBatchImageGeneration({ silent: true })
+      totalFailed += sbRes?.failed || 0
+      totalDone += sbRes?.current || 0
+    }
+    await loadDrama()
+    if (batchAllImagesStopping.value) {
+      ElMessage.info('一键生成全部图片已停止')
+    } else if (totalDone === 0) {
+      ElMessage.info('当前所有角色/道具/场景/分镜图片均已就绪，无需重复生成')
+    } else if (totalFailed === 0) {
+      ElMessage.success(`全部图片生成完成（共 ${totalDone} 张）`)
+    } else {
+      ElMessage.warning(`全部图片执行完毕（处理 ${totalDone} 张，失败 ${totalFailed} 张），请查看失败记录`)
+    }
+  } finally {
+    batchAllImagesRunning.value = false
+    batchAllImagesStopping.value = false
+    batchAllImagesStage.value = ''
+  }
+}
+
+async function startBatchImageGeneration({ silent = false } = {}) {
+  if (!currentEpisodeId.value || batchImageRunning.value || pipelineRunning.value) return { ok: false, skipped: true }
   batchImageErrors.value = []
   batchImageStopping.value = false
   batchImageRunning.value = true
@@ -6984,10 +7830,72 @@ async function startBatchImageGeneration() {
       await loadStoryboardMedia()
     }
     const boards = store.storyboards || []
-    const todo = boards.filter((sb) => !hasSbImage(sb))
+    const useFirstLastMode = storyboardUseFirstLastFrame.value
+
+    if (useFirstLastMode) {
+      // 首尾帧模式：串行逐镜补齐缺失的首帧与尾帧，保证尾帧自动带首帧站位锁
+      const hasFirst = (sb) => !!(getSbFirstImage(sb.id) || sb.image_url || sb.composed_image)
+      const hasLast = (sb) => !!(getSbLastImage(sb.id) || sb.last_frame_image_url || sb.last_frame_local_path)
+      const pairQueue = boards
+        .filter((sb) => !isSbUniversalMode(sb.id) && (!hasFirst(sb) || !hasLast(sb)))
+        .map((sb) => ({ sb, needFirst: !hasFirst(sb), needLast: !hasLast(sb) }))
+      const totalTasks = pairQueue.reduce((sum, item) => sum + (item.needFirst ? 1 : 0) + (item.needLast ? 1 : 0), 0)
+      if (totalTasks === 0) {
+        if (!silent) ElMessage.info('所有分镜的首尾帧均已生成')
+        return { ok: true, total: 0, current: 0, failed: 0 }
+      }
+      batchImageProgress.value = { current: 0, total: totalTasks, failed: 0 }
+      let doneCount = 0
+      let failedCount = 0
+      for (const item of pairQueue) {
+        if (batchImageStopping.value) break
+        const sb = item.sb
+        if (item.needFirst) {
+          await onGenerateSbFrameImage(sb, 'first')
+          if (sb.errorMsg) {
+            batchImageErrors.value.push(`#${sb.storyboard_number ?? sb.id}(首帧): ${sb.errorMsg}`)
+            failedCount++
+          }
+          doneCount++
+          batchImageProgress.value = { current: doneCount, total: totalTasks, failed: failedCount }
+        }
+        if (batchImageStopping.value) break
+        const latestSb = (store.storyboards || []).find((x) => x.id === sb.id) || sb
+        if (item.needLast) {
+          if (!hasFirst(latestSb)) {
+            batchImageErrors.value.push(`#${sb.storyboard_number ?? sb.id}(尾帧): 首帧未就绪，已跳过尾帧`)
+            failedCount++
+          } else {
+            await onGenerateSbFrameImage(latestSb, 'last')
+            if (latestSb.errorMsg) {
+              batchImageErrors.value.push(`#${sb.storyboard_number ?? sb.id}(尾帧): ${latestSb.errorMsg}`)
+              failedCount++
+            }
+          }
+          doneCount++
+          batchImageProgress.value = { current: doneCount, total: totalTasks, failed: failedCount }
+        }
+      }
+      await loadDrama()
+      await loadStoryboardMedia()
+      restoreSelectionsFromBackend()
+      if (!silent) {
+        if (batchImageStopping.value) ElMessage.info('一键生成全部首尾帧已停止')
+        else if (failedCount === 0) ElMessage.success(`全部首尾帧生成完成（共 ${doneCount} 张）`)
+        else ElMessage.warning(`首尾帧完成 ${doneCount - failedCount}/${totalTasks} 张，失败 ${failedCount} 张`)
+      }
+      return { ok: failedCount === 0, total: totalTasks, current: doneCount, failed: failedCount, stopped: batchImageStopping.value }
+    }
+
+    const todo = boards.filter((sb) => !isSbUniversalMode(sb.id) && !hasSbImage(sb))
     if (todo.length === 0) {
-      ElMessage.info('所有分镜均已有图片，无需重新生成')
-      return
+      if (!silent) {
+        const hasUniversalMissing = boards.some((sb) => isSbUniversalMode(sb.id) && !hasSbImage(sb))
+        ElMessage.info(hasUniversalMissing
+          ? '当前分镜处于全能模式（不展示分镜主图），如需生成分镜图请先切换为「经典分镜」'
+          : '所有分镜均已有图片，无需重新生成')
+      }
+      return { ok: true, total: 0, current: 0, failed: 0 }
     }
     batchImageProgress.value = { current: 0, total: todo.length, failed: 0 }
     const concurrency = pipelineConcurrency.value || 3
@@ -7005,7 +7913,7 @@ async function startBatchImageGeneration() {
           let frameTypeForCreate = gridMode.value !== 'single' ? gridMode.value : undefined
           if (useFirstLast) {
             // 首尾帧模式下，批量生成分镜图也必须走专业首帧提示词（含 layout_description 空间合同、专用 system prompt 等）
-            prompt = await ensureProfessionalFramePrompt(sb, 'first')
+            prompt = await ensureProfessionalFramePrompt(sb, 'first', { allowAiGenerate: !skipAiOnImageGen.value })
             frameTypeForCreate = 'storyboard_first'
           }
           const res = await imagesAPI.create({
@@ -7015,6 +7923,7 @@ async function startBatchImageGeneration() {
             style: getSelectedStyle(),
             frame_type: frameTypeForCreate,
             aspect_ratio: projectAspectRatio.value || '16:9',
+            ...(skipAiOnImageGen.value ? { skip_ai_polish: true } : {}),
           })
           if (res?.task_id) {
             const pollRes = await pollTask(res.task_id, () => loadSingleStoryboardMedia(sb.id))
@@ -7038,14 +7947,21 @@ async function startBatchImageGeneration() {
       }
     }
     await Promise.allSettled(Array.from({ length: Math.min(concurrency, todo.length) }, () => worker()))
-    if (!batchImageStopping.value) {
-      // 最终统一恢复选中状态，确保所有首帧生成后服务器绑定立即生效（与单条生成路径一致）
+    await loadDrama()
+    await loadStoryboardMedia()
+    if (!silent) {
+      if (!batchImageStopping.value) {
+        // 最终统一恢复选中状态，确保所有首帧生成后服务器绑定立即生效（与单条生成路径一致）
+        restoreSelectionsFromBackend()
+        if (batchImageProgress.value.failed === 0) ElMessage.success(`分镜图批量生成完成（共 ${todo.length} 条）`)
+        else ElMessage.warning(`批量完成，${batchImageProgress.value.failed}/${todo.length} 条失败`)
+      } else {
+        ElMessage.info('批量生成已停止')
+      }
+    } else if (!batchImageStopping.value) {
       restoreSelectionsFromBackend()
-      if (batchImageProgress.value.failed === 0) ElMessage.success(`分镜图批量生成完成（共 ${todo.length} 条）`)
-      else ElMessage.warning(`批量完成，${batchImageProgress.value.failed}/${todo.length} 条失败`)
-    } else {
-      ElMessage.info('批量生成已停止')
     }
+    return { ok: batchImageProgress.value.failed === 0, total: todo.length, current: doneCount, failed: batchImageProgress.value.failed, stopped: batchImageStopping.value }
   } finally {
     batchImageRunning.value = false
   }
@@ -7291,8 +8207,8 @@ function resolvePollMeta(meta = {}) {
   }
 }
 
-function pollTask(taskId, onDone, meta = {}) {
-  return genStore.pollTask(taskId, resolvePollMeta(meta), onDone, { ElMessage })
+function pollTask(taskId, onDone, meta = {}, options = {}) {
+  return genStore.pollTask(taskId, resolvePollMeta(meta), onDone, { ElMessage, ...options })
 }
 
 /** 一键生成视频：暂停时等待，返回 { paused: true } 表示被暂停中断 */
@@ -7345,14 +8261,14 @@ function pollTaskWithPause(taskId, onDone, meta = {}) {
       } catch (pollErr) {
         console.warn('[pollTaskWithPause] poll attempt failed:', pollErr?.message)
       }
-      if (attempts < maxAttempts) setTimeout(tick, nextInterval())
+      if (attempts < maxAttempts) trackTimeout(tick, nextInterval())
       else {
         const timeoutMsg = '任务查询超时（超过120分钟）'
         finishStore('failed', timeoutMsg)
         resolve({ status: 'timeout', error: timeoutMsg })
       }
     }
-    setTimeout(tick, nextInterval())
+    trackTimeout(tick, nextInterval())
   })
 }
 
@@ -7493,8 +8409,8 @@ async function runOneClickPipeline(textOnly = false) {
     if (chars.length === 0) {
       setPipelineStep(1, '提取角色...')
       try {
-        const outline = (store.scriptContent || '').toString().trim() || (storyInput.value || '').toString().trim() || undefined
-        const res = await generationAPI.generateCharacters(dramaIdVal, { episode_id: store.currentEpisode?.id ?? undefined, outline: outline || undefined })
+        // 全剧角色库：一次读取整部小说/全部分集提取所有角色并回链到各集
+        const res = await generationAPI.generateCharacters(dramaIdVal, { scope: 'drama' })
         const taskId = res?.task_id
         if (taskId) {
           const result = await pollTaskWithPause(taskId, () => loadDrama())
@@ -7571,7 +8487,7 @@ async function runOneClickPipeline(textOnly = false) {
     if (boards.length === 0) {
       setPipelineStep(4, '生成分镜脚本...')
       // 与手动生成一样，每 2 秒刷新一次分镜列表，让已解析的分镜逐步显示
-      const sbRefreshTimer = setInterval(refreshStoryboardsOnly, 2000)
+      const sbRefreshTimer = trackInterval(refreshStoryboardsOnly, 2000)
       try {
         const res = await dramaAPI.generateStoryboard(episodeId, {
           style,
@@ -7584,12 +8500,12 @@ async function runOneClickPipeline(textOnly = false) {
         const taskId = res?.task_id ?? (typeof res === 'string' ? res : null)
         if (taskId) {
           const result = await pollTaskWithPause(taskId, () => loadDrama())
-          if (result?.paused) { clearInterval(sbRefreshTimer); await waitForResume(); return }
+          if (result?.paused) { untrackInterval(sbRefreshTimer); await waitForResume(); return }
           if (result?.error) {
             // 任务失败，但后端可能已保存了部分分镜，确保最新状态显示出来再停止
             await loadDrama()
             addPipelineError('生成分镜', result.error)
-            clearInterval(sbRefreshTimer)
+            untrackInterval(sbRefreshTimer)
             return
           }
           if (result?.result?.truncated) {
@@ -7601,10 +8517,10 @@ async function runOneClickPipeline(textOnly = false) {
         await pipelineRest()
       } catch (e) {
         addPipelineError('生成分镜', e.message || String(e))
-        clearInterval(sbRefreshTimer)
+        untrackInterval(sbRefreshTimer)
         return
       }
-      clearInterval(sbRefreshTimer)
+      untrackInterval(sbRefreshTimer)
       await loadStoryboardMedia()
       boards = store.storyboards || []
     } else {
@@ -7763,7 +8679,7 @@ async function runOneClickPipeline(textOnly = false) {
     {
       await loadStoryboardMedia()
       boards = store.storyboards || []
-      const boardsWithoutImg = boards.filter((sb) => !hasSbImage(sb))
+      const boardsWithoutImg = boards.filter((sb) => !isSbUniversalMode(sb.id) && !hasSbImage(sb))
       const concurrency = pipelineConcurrency.value
       setPipelineStep(8, `生成分镜图（${boardsWithoutImg.length} 个，并发 ${concurrency}）...`)
       const { paused } = await runConcurrently(boardsWithoutImg, concurrency, async (sb) => {
@@ -7800,6 +8716,7 @@ async function runOneClickPipeline(textOnly = false) {
         }
       }, { getLabel: (sb) => '分镜图 #' + (sb.storyboard_number ?? sb.id) })
       if (paused) { await waitForResume() }
+      await loadDrama()
     }
 
     // ════════════════════════════════════════════════════════
@@ -7933,8 +8850,8 @@ async function runRepairPipeline() {
       await checkPause()
       pipelineCurrentStep.value = '正在生成角色列表...'
       try {
-        const outline = (store.scriptContent || '').toString().trim() || (storyInput.value || '').toString().trim() || undefined
-        const res = await generationAPI.generateCharacters(dramaIdVal, { episode_id: store.currentEpisode?.id ?? undefined, outline: outline || undefined })
+        // 全剧角色库：一次读取整部小说/全部分集提取所有角色并回链到各集
+        const res = await generationAPI.generateCharacters(dramaIdVal, { scope: 'drama' })
         const taskId = res?.task_id
         if (taskId) {
           const result = await pollTaskWithPause(taskId, () => loadDrama())
@@ -8120,7 +9037,7 @@ async function runRepairPipeline() {
     }
     // 先拉取分镜图片/视频列表，再批量生成分镜图（并发）
     await loadStoryboardMedia()
-    const boardsWithoutImg = boards.filter((sb) => !hasSbImage(sb))
+    const boardsWithoutImg = boards.filter((sb) => !isSbUniversalMode(sb.id) && !hasSbImage(sb))
     {
       const concurrency = pipelineConcurrency.value
       pipelineCurrentStep.value = `正在生成分镜图（并发${concurrency}）...`
@@ -8153,6 +9070,7 @@ async function runRepairPipeline() {
         if (ok && typeof ok === 'object' && ok.paused) return { paused: true }
       }, { getLabel: (sb) => '分镜图 #' + (sb.storyboard_number ?? sb.id) })
       if (paused) { await waitForResume() }
+      await loadDrama()
     }
     await loadStoryboardMedia()
     const boards2 = (store.storyboards || []).filter((sb) => {
@@ -8237,6 +9155,16 @@ async function runRepairPipeline() {
 
 
 onBeforeUnmount(() => {
+  isUnmounted = true
+  pipelineAbortRequested.value = true
+  if (pipelineResolveResume) {
+    pipelineResolveResume()
+    pipelineResolveResume = null
+  }
+  for (const id of activeTimeouts) clearTimeout(id)
+  activeTimeouts.clear()
+  for (const id of activeIntervals) clearInterval(id)
+  activeIntervals.clear()
 })
 
 function applyRouteToStore() {
@@ -9547,6 +10475,29 @@ html.light .section-desc { color: #6b7280; }
   gap: 4px;
 }
 .asset-item-left-right .asset-name span { flex: 1; min-width: 0; }
+.char-name-text { font-weight: 600; word-break: break-word; }
+.asset-tags-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin: -2px 0 8px;
+}
+.asset-tags-row :deep(.el-tag) {
+  flex: 0 0 auto;
+  padding: 0 6px;
+  font-size: 11px;
+  height: 20px;
+  line-height: 18px;
+}
+.asset-char-relation {
+  font-size: 12px;
+  color: #94a3b8;
+  line-height: 1.45;
+  margin-bottom: 10px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
 .btn-delete-icon { flex-shrink: 0; padding: 2px 4px !important; opacity: 0.45; transition: opacity 0.15s; }
 .btn-delete-icon:hover { opacity: 1; }
 /* 图片 + 操作按钮 竖向包裹 */
@@ -9573,6 +10524,296 @@ html.light .section-desc { color: #6b7280; }
 .asset-candidate-actions > span { width: 100%; color: #a78bfa; }
 .asset-cover-actions .el-button { flex: 1; justify-content: center; }
 html.light .asset-cover-actions { border-top-color: rgba(139,92,246,0.1); }
+/* 绑定 NSFW 角色图槽位与毛玻璃隐私遮罩 */
+.asset-nsfw-slot {
+  border-top: 1px dashed rgba(245, 158, 11, 0.45);
+  margin-top: 6px;
+  padding-top: 4px;
+}
+.asset-nsfw-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 8px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #f59e0b;
+}
+.nsfw-toggle-btn {
+  padding: 0 4px !important;
+  height: 18px !important;
+  font-size: 11px !important;
+}
+.asset-cover--nsfw {
+  position: relative;
+  width: 200px;
+  height: 120px;
+  overflow: hidden;
+  background: rgba(15, 23, 42, 0.6);
+}
+.dialog-nsfw-preview {
+  position: relative;
+  width: 320px;
+  height: 184px;
+  border-radius: 6px;
+  overflow: hidden;
+  cursor: pointer;
+  background: rgba(15, 23, 42, 0.6);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+}
+.dialog-nsfw-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.nsfw-blurred {
+  filter: blur(18px);
+  transform: scale(1.08);
+  transition: filter 0.18s ease, transform 0.18s ease;
+}
+.nsfw-blur-mask {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(15, 23, 42, 0.48);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  cursor: pointer;
+  user-select: none;
+}
+.nsfw-mask-text {
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(30, 41, 59, 0.78);
+  border: 1px solid rgba(248, 250, 252, 0.25);
+  color: #f8fafc;
+  font-size: 11px;
+  font-weight: 500;
+}
+.nsfw-hide-pill {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 2;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  background: rgba(15, 23, 42, 0.72);
+  color: #f8fafc;
+  font-size: 11px;
+  cursor: pointer;
+}
+.nsfw-hide-pill:hover {
+  background: rgba(15, 23, 42, 0.92);
+}
+/* 角色多 Seed 抽卡勾选与备选卡池 */
+.char-multiseed-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 2px 0 4px;
+}
+.char-multiseed-row :deep(.el-checkbox__label) {
+  font-size: 12px;
+  color: var(--text-secondary, #cbd5e1);
+}
+.char-multiseed-hint {
+  font-size: 11px;
+  padding: 0 5px;
+  border-radius: 4px;
+  color: #f87171;
+  background: rgba(248, 113, 113, 0.14);
+}
+.char-stop-btn {
+  flex: 0 0 auto !important;
+  padding: 5px 8px !important;
+}
+.char-candidate-pool {
+  padding: 5px 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(15, 23, 42, 0.25);
+}
+.char-candidate-pool--nsfw {
+  border-top-color: rgba(245, 158, 11, 0.35);
+}
+.char-pool-header {
+  font-size: 11px;
+  color: #94a3b8;
+  margin-bottom: 4px;
+}
+.char-pool-header--nsfw {
+  color: #f59e0b;
+}
+.char-candidate-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+}
+.char-cand-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border-radius: 4px;
+  overflow: hidden;
+  border: 1.5px solid transparent;
+  background: rgba(0, 0, 0, 0.2);
+}
+.char-cand-item.is-selected {
+  border-color: #22c55e;
+}
+.char-cand-thumb {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  overflow: hidden;
+  cursor: pointer;
+  background: rgba(15, 23, 42, 0.65);
+}
+.char-cand-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.char-cand-blur {
+  filter: blur(14px);
+  transform: scale(1.12);
+}
+.char-cand-mask {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  color: #f8fafc;
+  background: rgba(15, 23, 42, 0.52);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+.char-cand-rehide {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  border: none;
+  border-radius: 3px;
+  padding: 0 3px;
+  font-size: 9px;
+  line-height: 14px;
+  color: #fff;
+  background: rgba(15, 23, 42, 0.72);
+  cursor: pointer;
+}
+.char-cand-del {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 14px;
+  height: 14px;
+  border: none;
+  border-radius: 50%;
+  padding: 0;
+  font-size: 11px;
+  line-height: 14px;
+  color: #fff;
+  background: rgba(239, 68, 68, 0.85);
+  cursor: pointer;
+  opacity: 0.82;
+}
+.char-cand-del:hover { opacity: 1; }
+.char-cand-act {
+  border: none;
+  padding: 1px 0;
+  font-size: 10px;
+  line-height: 16px;
+  color: #e2e8f0;
+  background: rgba(139, 92, 246, 0.35);
+  cursor: pointer;
+}
+.char-cand-act--nsfw {
+  background: rgba(245, 158, 11, 0.32);
+}
+.char-cand-act.is-active {
+  color: #bbf7d0;
+  background: rgba(22, 163, 74, 0.5);
+  cursor: default;
+}
+.dialog-candidate-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(136px, 1fr));
+  gap: 10px;
+  width: 100%;
+}
+.dialog-cand-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px;
+  border-radius: 6px;
+  border: 1.5px solid rgba(148, 163, 184, 0.25);
+  background: rgba(15, 23, 42, 0.25);
+}
+.dialog-cand-card.is-selected {
+  border-color: #22c55e;
+}
+.dialog-cand-card--nsfw {
+  border-color: rgba(245, 158, 11, 0.35);
+}
+.dialog-cand-img {
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  object-fit: cover;
+  border-radius: 4px;
+  cursor: pointer;
+  display: block;
+}
+.dialog-cand-nsfw-wrap {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  overflow: hidden;
+  border-radius: 4px;
+  cursor: pointer;
+  background: rgba(15, 23, 42, 0.6);
+}
+.dialog-cand-seed {
+  font-size: 11px;
+  color: #94a3b8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dialog-cand-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+html.light .char-candidate-pool {
+  background: rgba(139, 92, 246, 0.04);
+  border-top-color: rgba(139, 92, 246, 0.14);
+}
+html.light .char-cand-item {
+  background: rgba(255, 255, 255, 0.85);
+}
+html.light .char-cand-act {
+  color: #4c1d95;
+  background: rgba(139, 92, 246, 0.14);
+}
+html.light .char-cand-act--nsfw {
+  color: #92400e;
+  background: rgba(245, 158, 11, 0.18);
+}
+html.light .char-cand-act.is-active {
+  color: #166534;
+  background: rgba(34, 197, 94, 0.22);
+}
+html.light .dialog-cand-card {
+  background: #f8fafc;
+}
 /* 额外参考图缩略图条 */
 .extra-images-strip {
   display: flex;

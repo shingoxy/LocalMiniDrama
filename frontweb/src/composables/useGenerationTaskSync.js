@@ -2,18 +2,25 @@ import { GEN_RESOURCE } from '@/stores/generationTaskStore'
 
 export function buildExtractTaskMeta(store, dramaId, episodeId, resourceType, labelSuffix) {
   const dramaTitle = store.drama?.title || ''
-  const ep = store.drama?.episodes?.find((e) => Number(e.id) === Number(episodeId))
-    || (Number(store.currentEpisode?.id) === Number(episodeId) ? store.currentEpisode : null)
-  const epNum = ep?.episode_number ?? store.currentEpisode?.episode_number
-  const epLabel = dramaTitle ? `${dramaTitle} · 第${epNum ?? ''}集` : `第${epNum ?? ''}集`
+  const wholeDrama = episodeId == null
+  const ep = wholeDrama
+    ? null
+    : store.drama?.episodes?.find((e) => Number(e.id) === Number(episodeId))
+      || (Number(store.currentEpisode?.id) === Number(episodeId) ? store.currentEpisode : null)
+  const epNum = wholeDrama ? null : (ep?.episode_number ?? store.currentEpisode?.episode_number)
+  const epLabel = wholeDrama
+    ? (dramaTitle ? `${dramaTitle} · 全剧` : '全剧')
+    : (dramaTitle ? `${dramaTitle} · 第${epNum ?? ''}集` : `第${epNum ?? ''}集`)
+  const effectiveEpisodeId = wholeDrama ? 0 : episodeId
   return {
     dramaId,
-    episodeId,
+    episodeId: effectiveEpisodeId,
     dramaTitle,
     episodeNumber: epNum,
     resourceType,
-    resourceId: episodeId,
+    resourceId: wholeDrama ? 0 : episodeId,
     label: `${epLabel} ${labelSuffix}`,
+    scope: wholeDrama ? 'drama' : 'episode',
   }
 }
 
@@ -24,6 +31,17 @@ export function isEpisodeExtractRunning(genStore, dramaId, episodeId, resourceTy
     episodeId,
     resourceType,
     resourceId: episodeId,
+  })
+}
+
+/** 全剧角色提取挂在 dramaId 的 0 号作用域任务键上，切集不会重复显示，也不会随单集切换丢失 loading */
+export function isDramaExtractRunning(genStore, dramaId, resourceType) {
+  if (dramaId == null || !genStore) return false
+  return genStore.isRunning({
+    dramaId,
+    episodeId: 0,
+    resourceType,
+    resourceId: 0,
   })
 }
 

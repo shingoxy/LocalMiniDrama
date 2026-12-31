@@ -1,13 +1,47 @@
 const { createHash } = require('crypto');
 const { json } = require('./videoModelSelection');
+const LOCAL_VIDEO_PROVIDERS = new Set(['local_tela', 'local_comfyui']);
 const DEFAULTS = {
   comfy_url: 'http://127.0.0.1:8188', local_timeout_minutes: 120, retry_multiplier: 1,
   expected_episodes_per_month: 20, subscriptions: [],
   electricity: { enabled: false, power_w: 0, price_per_kwh: 0 },
+  tela: {
+    bin: 'tela',
+    checkpoint: 'minimax_h3_fl2va_pruned_int8_convrot.safetensors',
+    text_encoder: 'qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors',
+    vram_budget: '8gb',
+    cuda_graph: 'off',
+    spark: true,
+    sampler: 'euler',
+    steps: 4,
+    cfg: 1,
+    shift: '12/3',
+    audio: 'generate',
+    quant_dit: 'int8',
+    quant_text: 'nvfp4a8',
+    quant_vae_video_dec: 'int8:bf16',
+    quant_attn_dense: 'f16',
+    loras: [
+      {
+        name: 'minimax_h3_fl2v_lightx2v_turbo_4step_v0.1_comfy_resized_avg_rank_21_bf16.safetensors',
+        strength: 1,
+        mode: 'branch',
+        enabled: true,
+      },
+    ],
+  },
 };
 function settings(db) {
   const value = json(db.prepare("SELECT value FROM global_settings WHERE key = 'hybrid_video'").get()?.value);
-  return { ...DEFAULTS, ...value, electricity: { ...DEFAULTS.electricity, ...value.electricity } };
+  const tela = {
+    ...DEFAULTS.tela,
+    ...(value.tela || {}),
+    // 保留空数组 []（用户主动关闭所有 LoRA），仅在缺失时回退默认 4 步 LoRA
+    loras: Array.isArray(value.tela?.loras)
+      ? value.tela.loras.map(l => ({ ...l }))
+      : DEFAULTS.tela.loras.map(l => ({ ...l })),
+  };
+  return { ...DEFAULTS, ...value, electricity: { ...DEFAULTS.electricity, ...value.electricity }, tela };
 }
 function nonnegative(v, label, nullable = false) {
   if (nullable && (v == null || v === '')) return null;
@@ -16,9 +50,26 @@ function nonnegative(v, label, nullable = false) {
   return n;
 }
 function saveSettings(db, input) {
-  const s = { ...settings(db), ...input };
+  const prev = settings(db);
+  const s = { ...prev, ...input };
   const u = new URL(s.comfy_url);
-  if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password || u.search || u.hash) throw new Error('ComfyUI 地址必须是无凭据的 HTTP(S) 地址');
+  if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password || u.search || u.hash || (u.pathname && u.pathname !== '/')) {
+    throw new Error('ComfyUI 地址必须是无凭据、无路径参数的标准 HTTP(S) 根地址');
+  }
+  const { normalizeHostname, isLoopbackHost, isMetadataOrLinkLocalHost, getSelfServerPort } = require('../utils/remoteUrlGuard');
+  const comfyHost = normalizeHostname(u.hostname);
+  if (isMetadataOrLinkLocalHost(comfyHost)) {
+    throw new Error('ComfyUI 地址不允许指向云元数据、链路本地或未指定地址');
+  }
+  if (isLoopbackHost(comfyHost)) {
+    const port = u.port ? Number(u.port) : (u.protocol === 'https:' ? 443 : 80);
+    if (port === getSelfServerPort()) {
+      throw new Error(`ComfyUI 地址不允许指向本服务自身端口 (${port})`);
+    }
+    if (port < 1024) {
+      throw new Error(`ComfyUI 地址不允许指向本机特权端口 (${port})`);
+    }
+  }
   s.comfy_url = u.toString().replace(/\/$/, '');
   if (![1, 1.2, 1.5, 2].includes(Number(s.retry_multiplier))) throw new Error('Retry Multiplier 必须为 1/1.2/1.5/2');
   s.retry_multiplier = Number(s.retry_multiplier);
@@ -28,6 +79,38 @@ function saveSettings(db, input) {
   if (!s.local_timeout_minutes || s.local_timeout_minutes > 1440) throw new Error('本地超时必须在 1–1440 分钟');
   s.electricity = { enabled: s.electricity?.enabled === true,
     power_w: nonnegative(s.electricity?.power_w, '系统功耗'), price_per_kwh: nonnegative(s.electricity?.price_per_kwh, '电价') };
+  const prevTela = prev.tela;
+  const rawTela = input.tela && typeof input.tela === 'object' ? { ...prevTela, ...input.tela } : { ...prevTela };
+  rawTela.bin = require('./telaVideoProvider').validateTelaBin(rawTela.bin);
+  rawTela.checkpoint = String(rawTela.checkpoint || DEFAULTS.tela.checkpoint).trim();
+  rawTela.text_encoder = rawTela.text_encoder == null ? '' : String(rawTela.text_encoder).trim();
+  rawTela.vram_budget = String(rawTela.vram_budget || '8gb').trim();
+  rawTela.cuda_graph = ['off', 'on', 'auto'].includes(rawTela.cuda_graph) ? rawTela.cuda_graph : 'off';
+  rawTela.spark = rawTela.spark !== false;
+  rawTela.sampler = String(rawTela.sampler || 'euler').trim();
+  const steps = Number(rawTela.steps ?? 4);
+  if (!Number.isInteger(steps) || steps < 1 || steps > 100) throw new Error('Tela 步数须为 1–100 的整数');
+  rawTela.steps = steps;
+  const cfg = Number(rawTela.cfg ?? 1);
+  if (!Number.isFinite(cfg) || cfg < 0 || cfg > 20) throw new Error('Tela CFG 须为 0–20 的数字');
+  rawTela.cfg = cfg;
+  rawTela.shift = rawTela.shift == null ? '' : String(rawTela.shift).trim();
+  rawTela.audio = String(rawTela.audio || 'generate').trim();
+  for (const qk of ['quant_dit', 'quant_text', 'quant_vae_video_dec', 'quant_attn_dense']) {
+    rawTela[qk] = String(rawTela[qk] || DEFAULTS.tela[qk]).trim();
+  }
+  const rawLoras = input.tela && 'loras' in input.tela ? input.tela.loras : prevTela.loras;
+  if (!Array.isArray(rawLoras) || rawLoras.length > 20) throw new Error('Tela LoRA 列表格式错误（最多 20 项）');
+  rawTela.loras = rawLoras.map(l => {
+    if (!l || typeof l !== 'object') throw new Error('Tela LoRA 项格式错误');
+    const name = String(l.name || '').trim();
+    if (!name) throw new Error('Tela LoRA 文件名不能为空');
+    const strength = Number(l.strength ?? 1);
+    if (!Number.isFinite(strength) || strength < -10 || strength > 10) throw new Error('Tela LoRA 强度须在 -10–10');
+    const mode = ['auto', 'branch', 'fold', 'ref'].includes(l.mode) ? l.mode : 'branch';
+    return { name, strength, mode, enabled: l.enabled !== false };
+  });
+  s.tela = rawTela;
   if (!Array.isArray(s.subscriptions) || s.subscriptions.length > 20) throw new Error('套餐格式错误');
   s.subscriptions = s.subscriptions.map(p => ({ name: String(p.name || '').slice(0, 100), enabled: p.enabled === true,
     monthly_fee: nonnegative(p.monthly_fee, '月费'), included_quota: nonnegative(p.included_quota, '额度', true),
@@ -58,15 +141,15 @@ function rate(db, model, resolution) {
   return db.prepare("SELECT * FROM video_cost_prices WHERE provider = ? AND model = ? AND resolution IN (?, '*') AND effective_date <= ? ORDER BY CASE WHEN resolution = ? THEN 0 ELSE 1 END,effective_date DESC LIMIT 1")
     .get(model.provider, model.model, resolution || '*', new Date().toISOString().slice(0, 10), resolution || '*');
 }
-function localSpeed(db, resolution) {
-  let rows = db.prepare("SELECT generation_elapsed_seconds, output_duration, resolution, generation_metadata FROM video_generations WHERE provider = 'local_comfyui' AND status = 'completed' AND generation_elapsed_seconds > 0 AND output_duration > 0 AND deleted_at IS NULL ORDER BY id DESC LIMIT 30").all();
+function localSpeed(db, resolution, provider = 'local_tela') {
+  let rows = db.prepare("SELECT generation_elapsed_seconds, output_duration, resolution, generation_metadata FROM video_generations WHERE provider = ? AND status = 'completed' AND generation_elapsed_seconds > 0 AND output_duration > 0 AND deleted_at IS NULL ORDER BY id DESC LIMIT 30").all(provider);
   if (resolution) rows = rows.filter(r => r.resolution === resolution || json(r.generation_metadata).resolution_key === resolution);
   if (!rows.length) return { seconds_per_output_second: null, samples: 0 };
   return { seconds_per_output_second: rows.reduce((n,r)=>n+r.generation_elapsed_seconds,0) / rows.reduce((n,r)=>n+r.output_duration,0), samples: rows.length };
 }
 function estimateShot(db, model, duration, resolution, s = settings(db)) {
   const pricing = rate(db, model, resolution);
-  const speed = model.local ? localSpeed(db, resolution) : { seconds_per_output_second: null, samples: 0 };
+  const speed = model.local ? localSpeed(db, resolution, model.provider) : { seconds_per_output_second: null, samples: 0 };
   const compute = speed.seconds_per_output_second == null ? null : duration * speed.seconds_per_output_second;
   let api = model.local ? 0 : null;
   if (!model.local && pricing?.price != null) {
@@ -116,7 +199,7 @@ function summarize(db, shots, s = settings(db), episodes = 1) {
     const unit = shot => p.quota_unit === 'seconds' ? shot.duration : 1;
     const predicted = covered.reduce((n,shot)=>n+unit(shot),0) * episodes;
     const month = new Date().toISOString().slice(0,7);
-    const history = db.prepare("SELECT provider, duration, cost_metadata FROM video_generations WHERE started_at LIKE ? AND provider <> 'local_comfyui'").all(month + '%');
+    const history = db.prepare("SELECT provider, duration, cost_metadata FROM video_generations WHERE started_at LIKE ? AND provider NOT IN ('local_tela', 'local_comfyui')").all(month + '%');
     const used = history.filter(r => (!p.provider || r.provider === p.provider) && json(r.cost_metadata).pricing?.billing_type === 'monthly_subscription')
       .reduce((n,r)=>n+(p.quota_unit === 'seconds' ? Number(r.duration||0) : 1),0);
     const extra = Math.max(0,used+predicted-p.included_quota)-Math.max(0,used-p.included_quota);
@@ -139,12 +222,12 @@ function finishRecord(db, id) {
   const ended = row.completed_at || new Date().toISOString();
   const elapsed = Math.max(0,(Date.parse(ended)-Date.parse(row.started_at))/1000);
   const metadata = json(row.cost_metadata);
-  if (row.provider === 'local_comfyui') {
+  if (LOCAL_VIDEO_PROVIDERS.has(row.provider)) {
     metadata.electricity_cost_measured = metadata.electricity_settings?.enabled && row.generation_elapsed_seconds != null
       ? row.generation_elapsed_seconds / 3600 * metadata.electricity_settings.power_w / 1000 * metadata.electricity_settings.price_per_kwh : null;
     db.prepare('UPDATE video_generations SET cost_metadata = ? WHERE id = ?').run(JSON.stringify(metadata),id);
   }
   db.prepare('UPDATE video_generations SET completed_at = ?, elapsed_seconds = ?, calculated_cost = ?, actual_cost = ? WHERE id = ?')
-    .run(ended, elapsed, row.estimated_cost, row.provider === 'local_comfyui' ? 0 : null, id);
+    .run(ended, elapsed, row.estimated_cost, LOCAL_VIDEO_PROVIDERS.has(row.provider) ? 0 : null, id);
 }
 module.exports = { DEFAULTS, settings, saveSettings, prices, savePrices, estimateShot, summarize, settingsHash, localSpeed, finishRecord };

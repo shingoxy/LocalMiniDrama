@@ -13,8 +13,8 @@ function createApp() {
   const db = getDb(config.database);
   const { runMigrationsAndEnsure } = require('./db/migrate.js');
   runMigrationsAndEnsure(db);
-  const { registerSecret } = require('./utils/redactSecrets');
-  for (const row of db.prepare('SELECT api_key FROM ai_service_configs').all()) registerSecret(row.api_key);
+  const { registerConfigSecrets } = require('./services/aiConfigService');
+  for (const row of db.prepare('SELECT api_key, settings FROM ai_service_configs').all()) registerConfigSecrets(row);
   require('./services/googleProxyService').initFromDb(db);
 
   // 厂商锁定模式：在迁移完成后同步 vendor_lock 配置
@@ -52,6 +52,8 @@ function createApp() {
   );
 
   app.use((req, res, next) => {
+    // 跳过日志面板自身的轮询请求，避免刷屏
+    if (req.path === '/api/v1/logs' || req.path === '/api/v1/logs/clear') return next();
     log.info(req.method, req.path);
     next();
   });
@@ -92,7 +94,7 @@ function createApp() {
       else res.status(404).end();
     });
     app.get('*', (req, res, next) => {
-      if (req.path.startsWith('/api')) return next();
+      if (req.path.startsWith('/api') || req.path === '/static' || req.path.startsWith('/static/')) return next();
       const indexHtml = path.join(webDist, 'index.html');
       if (fs.existsSync(indexHtml)) res.sendFile(indexHtml);
       else next();
@@ -119,9 +121,18 @@ function createApp() {
     log.errorw('Unhandled error', { error: err.message, path: req.path });
     if (!res.headersSent) {
       const isFileTooLarge = err.code === 'LIMIT_FILE_SIZE' || (err.message && err.message.includes('File too large'));
-      const status = isFileTooLarge ? 413 : 500;
-      const message = isFileTooLarge ? '图片大小不能超过 16MB，请压缩后重试' : (err.message || '服务器错误');
-      res.status(status).json({ success: false, error: { code: isFileTooLarge ? 'FILE_TOO_LARGE' : 'INTERNAL_ERROR', message }, timestamp: new Date().toISOString() });
+      if (isFileTooLarge) {
+        let message = '文件大小超过限制，请压缩后重试';
+        if (req.path === '/api/v1/dramas/import') message = '项目 ZIP 文件不能超过 500MB';
+        else if (req.path === '/api/v1/dramas/import-novel') message = '小说文本文件不能超过 20MB';
+        else if (req.path.endsWith('/sd2-voice-upload')) message = '音频文件不能超过 10MB';
+        else if (req.path === '/api/v1/upload/image' || req.path.endsWith('/upload-image')) message = '图片大小不能超过 16MB，请压缩后重试';
+        return res.status(413).json({ success: false, error: { code: 'FILE_TOO_LARGE', message }, timestamp: new Date().toISOString() });
+      }
+      const status = err.statusCode === 400 ? 400 : 500;
+      const code = status === 400 ? 'BAD_REQUEST' : 'INTERNAL_ERROR';
+      const message = err.message || '服务器错误';
+      res.status(status).json({ success: false, error: { code, message }, timestamp: new Date().toISOString() });
     }
   });
 

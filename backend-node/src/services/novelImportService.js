@@ -50,21 +50,23 @@ function detectChaptersByRules(text) {
 /**
  * 用 AI 将章节内容摘要为剧本形式
  */
-async function summarizeChapterToScript(db, log, chapterTitle, chapterContent, dramaTitle) {
-  const maxLen = 2000;
+async function summarizeChapterToScript(db, log, chapterTitle, chapterContent, dramaTitle, context = {}) {
+  const maxLen = 12000;
   const truncated = chapterContent.length > maxLen ? chapterContent.slice(0, maxLen) + '...' : chapterContent;
   const userPrompt = `小说名称：${dramaTitle || '未知'}
 章节标题：${chapterTitle}
 
-章节原文（部分）：
+章节原文：
 ${truncated}
 
-请将上述章节内容改写为短剧剧本格式，包含：场景描述、角色对话、动作说明。输出为中文纯文本，不需要 JSON 格式，长度200-500字。`;
+请将上述章节内容改写为短剧剧本格式，包含：场景描述、角色对话、动作说明。务必保留本章中全部出场角色姓名、关系、场景与关键道具信息，不要过度压缩或删减重要人物与情节。输出为中文纯文本，不需要 JSON 格式。`;
 
   try {
     const result = await aiClient.generateText(db, log, 'text', userPrompt, null, {
       scene_key: 'novel_import',
-      max_tokens: 800,
+      dramaId: context.dramaId || undefined,
+      contentMode: context.contentMode ?? undefined,
+      max_tokens: 2000,
       temperature: 0.7,
     });
     return result || chapterContent.slice(0, 500);
@@ -76,9 +78,9 @@ ${truncated}
 
 /**
  * 主入口：解析小说文本，返回章节列表
- * @returns {{ chapters: Array<{title, content, script}> }}
+ * @returns {{ chapters: Array<{index, title, content, script, source_title, source_content}> }}
  */
-async function importNovel(db, log, { text, title, maxChapters, aiSummarize }) {
+async function importNovel(db, log, { text, title, maxChapters, aiSummarize, dramaId, contentMode }) {
   if (!text || !text.trim()) throw new Error('小说内容不能为空');
 
   const chapters = detectChaptersByRules(text);
@@ -87,20 +89,23 @@ async function importNovel(db, log, { text, title, maxChapters, aiSummarize }) {
     chapters.push({ title: title || '第一集', content: text.trim() });
   }
 
-  const limit = Math.min(maxChapters || 20, chapters.length);
+  const requestedLimit = Math.max(1, Math.min(500, Number(maxChapters) || 50));
+  const limit = Math.min(requestedLimit, chapters.length);
   const result = [];
 
   for (let i = 0; i < limit; i++) {
     const ch = chapters[i];
     let script = ch.content;
     if (aiSummarize) {
-      script = await summarizeChapterToScript(db, log, ch.title, ch.content, title);
+      script = await summarizeChapterToScript(db, log, ch.title, ch.content, title, { dramaId, contentMode });
     }
     result.push({
       index: i + 1,
       title: ch.title,
       content: ch.content.slice(0, 300),
       script,
+      source_title: ch.title,
+      source_content: ch.content,
     });
   }
 

@@ -10,6 +10,7 @@ const jimengMaterialHubService = require('./jimengMaterialHubService');
 const modelArkAssetConfigService = require('./modelArkAssetConfigService');
 const uploadService = require('./uploadService');
 const seedance2AssetGuards = require('../utils/seedance2AssetGuards');
+const { resolveNsfwPatch } = require('../utils/nsfwProfile');
 const {
   appendSourceIdFilters,
   findExistingLibraryItem,
@@ -306,9 +307,44 @@ function addCharacterToMaterialLibrary(db, log, characterId) {
   return { ok: true, item: getLibraryItem(db, String(info.lastInsertRowid)), duplicated: false };
 }
 
+/** 规范化角色别名列表：支持数组或分隔字符串，去重并排除主名 */
+function normalizeAliasesInput(raw, primaryName) {
+  const normKey = (v) => String(v == null ? '' : v).trim().toLowerCase().replace(/\s+/g, '');
+  const primaryKey = normKey(primaryName);
+  let items = [];
+  if (Array.isArray(raw)) {
+    items = raw;
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        items = Array.isArray(parsed) ? parsed : trimmed.split(/[,，、;；|/\n]+/);
+      } catch (_) {
+        items = trimmed.split(/[,，、;；|/\n]+/);
+      }
+    } else {
+      items = trimmed.split(/[,，、;；|/\n]+/);
+    }
+  }
+  const seen = new Set();
+  const out = [];
+  for (const item of items) {
+    const text = typeof item === 'string' ? item.trim() : '';
+    if (!text || text.length > 40) continue;
+    const key = normKey(text);
+    if (!key || key === primaryKey || seen.has(key)) continue;
+    seen.add(key);
+    out.push(text);
+    if (out.length >= 24) break;
+  }
+  return out;
+}
+
 function updateCharacter(db, log, characterId, req) {
   const charRow = db
-    .prepare('SELECT id, drama_id, local_path, image_url, seedance2_asset FROM characters WHERE id = ? AND deleted_at IS NULL')
+    .prepare('SELECT id, drama_id, name, local_path, image_url, seedance2_asset, nsfw_level, adult_profile FROM characters WHERE id = ? AND deleted_at IS NULL')
     .get(Number(characterId));
   if (!charRow) return { ok: false, error: 'character not found' };
   const drama = db.prepare('SELECT id FROM dramas WHERE id = ? AND deleted_at IS NULL').get(charRow.drama_id);
@@ -321,10 +357,50 @@ function updateCharacter(db, log, characterId, req) {
   if (req.personality != null) { updates.push('personality = ?'); params.push(req.personality); }
   if (req.description != null) { updates.push('description = ?'); params.push(req.description); }
   if (req.image_url != null) { updates.push('image_url = ?'); params.push(req.image_url); }
-  if (req.local_path != null) { updates.push('local_path = ?'); params.push(req.local_path); }
+  const { getStorageRoot, validateStoredLocalPath } = require('../utils/storagePathGuard');
+  const storageRoot = getStorageRoot();
+  if (req.local_path != null) {
+    const check = validateStoredLocalPath(req.local_path, storageRoot, { fieldName: 'local_path' });
+    if (!check.ok) return { ok: false, error: check.error };
+    updates.push('local_path = ?');
+    params.push(check.value);
+  }
   if (req.polished_prompt != null) { updates.push('polished_prompt = ?'); params.push(req.polished_prompt); }
+  if (req.polished_prompt_sfw != null) {
+    updates.push('polished_prompt_sfw = ?');
+    params.push(req.polished_prompt_sfw);
+    if (req.polished_prompt == null) { updates.push('polished_prompt = ?'); params.push(req.polished_prompt_sfw); }
+  }
+  if (req.polished_prompt_nsfw !== undefined) { updates.push('polished_prompt_nsfw = ?'); params.push(req.polished_prompt_nsfw); }
+  if (req.nsfw_image_url !== undefined) { updates.push('nsfw_image_url = ?'); params.push(req.nsfw_image_url); }
+  if (req.nsfw_local_path !== undefined) {
+    const check = validateStoredLocalPath(req.nsfw_local_path, storageRoot, { fieldName: 'nsfw_local_path' });
+    if (!check.ok) return { ok: false, error: check.error };
+    updates.push('nsfw_local_path = ?');
+    params.push(check.value);
+  }
   if (req.stages != null) { updates.push('stages = ?'); params.push(typeof req.stages === 'string' ? req.stages : JSON.stringify(req.stages)); }
   if (req.negative_prompt !== undefined) { updates.push('negative_prompt = ?'); params.push(req.negative_prompt); }
+  if (req.multi_seed !== undefined) {
+    const ms = req.multi_seed === null || req.multi_seed === ''
+      ? null
+      : (req.multi_seed === true || Number(req.multi_seed) === 1 ? 1 : 0);
+    updates.push('multi_seed = ?');
+    params.push(ms);
+  }
+  if (req.aliases !== undefined) {
+    const primaryName = req.name != null ? req.name : charRow.name;
+    updates.push('aliases = ?');
+    params.push(JSON.stringify(normalizeAliasesInput(req.aliases, primaryName)));
+  }
+  const nsfwPatch = resolveNsfwPatch(charRow, req);
+  if (nsfwPatch.error) return { ok: false, error: nsfwPatch.error };
+  if (nsfwPatch.changed) {
+    updates.push('nsfw_level = ?');
+    params.push(nsfwPatch.nsfw_level);
+    updates.push('adult_profile = ?');
+    params.push(nsfwPatch.adult_profile);
+  }
   if (updates.length === 0) return { ok: true };
   if (req.image_url != null || req.local_path != null) {
     seedance2AssetGuards.markStaleOnCharacterMainImageDrift(db, log, charRow, {
@@ -446,13 +522,33 @@ function detectGenderFromDescription(text) {
   return null;
 }
 
+function isCharacterNsfwEligible(char) {
+  const lv = String(char?.nsfw_level || '').trim().toLowerCase();
+  return lv === 'suggestive' || lv === 'explicit';
+}
+
+/** 剥离偶发被模型复读进 SFW 正文的 18+ 系统指令段（绝不作用于 NSFW 分支） */
+function stripContentModeLeakage(text) {
+  if (!text || typeof text !== 'string') return '';
+  return text
+    .replace(/\r?\n*(?:【内容模式：18\+[^\n]*】|\[Content Mode:\s*Adult 18\+\])[\s\S]*?(?=\r?\n---|\r?\n【|$)/gi, '\n')
+    .replace(/(\r?\n){3,}/g, '\n\n')
+    .trim();
+}
+
 /**
  * @param {string} fourViewDescription 文本AI润色后的角色四格描述
  * @param {string} [styleEn] default_style_en 或 fallback default_style
  * @param {string} [styleZh] default_style_zh（可与 en 相同；相同时不重复输出英文行）
+ * @param {{ variant?: 'sfw'|'nsfw', nsfwLevel?: string }} [options]
  */
-function buildFourViewImagePrompt(fourViewDescription, styleEn, styleZh) {
-  const imageLayoutInstruction = promptI18n.getRoleGenerateImagePrompt();
+function buildFourViewImagePrompt(fourViewDescription, styleEn, styleZh, options = {}) {
+  const isNsfw = options?.variant === 'nsfw';
+  // 仅对 SFW 基准剥离可能误混入的 18+ 系统指令段落，NSFW 分支原样保留
+  const safeDescription = isNsfw ? fourViewDescription : stripContentModeLeakage(fourViewDescription);
+  const imageLayoutInstruction = isNsfw
+    ? promptI18n.getRoleNsfwGenerateImagePrompt(options?.nsfwLevel || 'explicit')
+    : promptI18n.getRoleGenerateImagePrompt();
   const zh = (styleZh || '').trim();
   const en = (styleEn || '').trim();
 
@@ -462,7 +558,7 @@ function buildFourViewImagePrompt(fourViewDescription, styleEn, styleZh) {
   else if (en && !zh) styleLines.push(`MANDATORY ART STYLE (all 4 panels): ${en}.`);
   const styleHeader = styleLines.length ? `${styleLines.join('\n')}\n\n` : '';
 
-  const gender = detectGenderFromDescription(fourViewDescription);
+  const gender = detectGenderFromDescription(safeDescription);
   const genderEnforcement = gender === 'MALE'
     ? 'GENDER: male only — masculine build and facial features; do not feminize.'
     : gender === 'FEMALE'
@@ -474,13 +570,13 @@ function buildFourViewImagePrompt(fourViewDescription, styleEn, styleZh) {
   if (zh || en) tailParts.push(`Reiterate: same art style as above (${en || zh}).`);
   const tail = tailParts.length ? `\n\n---\n\n${tailParts.join(' ')}` : '';
 
-  return `${styleHeader}${imageLayoutInstruction}\n\n---\n\n${fourViewDescription}${tail}`;
+  return `${styleHeader}${imageLayoutInstruction}\n\n---\n\n${safeDescription}${tail}`;
 }
 
 /**
  * 仅生成（并保存）角色四视图提示词，不触发图片生成。
  * 供前端「生成提示词」按钮调用，或提取角色后后台异步调用。
- * @returns {{ ok: boolean, polished_prompt?: string, error?: string }}
+ * @returns {{ ok: boolean, polished_prompt?: string, polished_prompt_sfw?: string, error?: string }}
  */
 async function generateCharacterPromptOnly(db, log, cfg, characterId, modelName, style) {
   const charRow = db.prepare(
@@ -508,9 +604,12 @@ async function generateCharacterPromptOnly(db, log, cfg, characterId, modelName,
 
   let fourViewDescription;
   try {
+    // 常规 SFW 角色参考表强制跳过全局 18+ 注入，保证 SFW 与 NSFW 提示词严格分轨
     fourViewDescription = await aiClient.generateText(db, log, 'text', userPrompt, systemPrompt, {
       scene_key: 'role_image_polish',
       model: modelName || undefined,
+      dramaId: charRow.drama_id,
+      skipContentMode: true,
       max_tokens: 4000,
     });
   } catch (err) {
@@ -520,20 +619,97 @@ async function generateCharacterPromptOnly(db, log, cfg, characterId, modelName,
 
   const styleEn = (mergedCfg.style.default_style_en || mergedCfg.style.default_style || '').trim();
   const styleZh = (mergedCfg.style.default_style_zh || '').trim();
-  const polishedPrompt = buildFourViewImagePrompt(fourViewDescription, styleEn, styleZh);
+  const polishedPrompt = buildFourViewImagePrompt(fourViewDescription, styleEn, styleZh, { variant: 'sfw' });
 
-  // 保存到 characters.polished_prompt
-  db.prepare('UPDATE characters SET polished_prompt = ?, updated_at = ? WHERE id = ?').run(
-    polishedPrompt, new Date().toISOString(), Number(characterId)
+  // 同步写入 polished_prompt 与镜像字段 polished_prompt_sfw
+  db.prepare('UPDATE characters SET polished_prompt = ?, polished_prompt_sfw = ?, updated_at = ? WHERE id = ?').run(
+    polishedPrompt, polishedPrompt, new Date().toISOString(), Number(characterId)
   );
 
   log.info('[四视图提示词] 生成并保存完成', { character_id: characterId, length: polishedPrompt.length });
-  return { ok: true, polished_prompt: polishedPrompt };
+  return { ok: true, polished_prompt: polishedPrompt, polished_prompt_sfw: polishedPrompt };
+}
+
+/**
+ * 仅生成（并保存）绑定 NSFW 角色参考表提示词，不触发图片生成。
+ * 若尚未生成 SFW 基准提示词，会先自动生成 SFW 提示词再基于它锁脸生成 NSFW 提示词。
+ */
+async function generateCharacterNsfwPromptOnly(db, log, cfg, characterId, modelName, style) {
+  const charRow = db.prepare(
+    'SELECT id, drama_id, name, appearance, description, polished_prompt, polished_prompt_sfw, nsfw_level, adult_profile FROM characters WHERE id = ? AND deleted_at IS NULL'
+  ).get(Number(characterId));
+  if (!charRow) return { ok: false, error: 'character not found' };
+  if (!isCharacterNsfwEligible(charRow)) {
+    return { ok: false, error: '该角色 NSFW 等级为 none，无需生成 NSFW 提示词' };
+  }
+
+  // 严格保证先有 SFW 基准提示词，再派生绑定的 NSFW 提示词
+  let sfwPrompt = String(charRow.polished_prompt_sfw || charRow.polished_prompt || '').trim();
+  if (!sfwPrompt) {
+    const sfwOut = await generateCharacterPromptOnly(db, log, cfg, characterId, modelName, style);
+    if (sfwOut?.ok && sfwOut?.polished_prompt) {
+      sfwPrompt = String(sfwOut.polished_prompt).trim();
+    } else {
+      sfwPrompt = String(charRow.appearance || charRow.description || charRow.name || '').trim();
+    }
+  }
+
+  const dramaFull = db.prepare('SELECT id, style, metadata FROM dramas WHERE id = ? AND deleted_at IS NULL').get(charRow.drama_id);
+  let mergedCfg = mergeCfgStyleWithDrama(cfg, dramaFull || {});
+  mergedCfg = applyStyleOverrideToCfg(mergedCfg, style);
+
+  const systemPrompt = promptI18n.getRoleNsfwPolishPrompt(mergedCfg, { nsfwLevel: charRow.nsfw_level });
+  const adultContext = String(charRow.adult_profile || charRow.appearance || charRow.description || charRow.name || '').trim();
+  const userPrompt = [
+    `角色名称：${charRow.name}`,
+    `NSFW 等级：${charRow.nsfw_level}`,
+    '',
+    '【SFW 基准角色提示词（必须100%锁定面部、发型、肤色、年龄、体型比例与画风，仅按下方成人档案改写着装/裸露与体型细节）】',
+    sfwPrompt,
+    '',
+    '【剧情成人档案（adult_profile）】',
+    adultContext,
+  ].join('\n');
+
+  log.info('[NSFW四视图提示词] 开始生成', { character_id: characterId, name: charRow.name, nsfw_level: charRow.nsfw_level });
+
+  let nsfwDescription;
+  try {
+    nsfwDescription = await aiClient.generateText(db, log, 'text', userPrompt, systemPrompt, {
+      scene_key: 'role_image_polish',
+      model: modelName || undefined,
+      dramaId: charRow.drama_id,
+      contentMode: 'adult',
+      max_tokens: 4000,
+    });
+  } catch (err) {
+    log.error('[NSFW四视图提示词] 文本AI失败，降级拼接外貌与成人档案', { character_id: characterId, error: err.message });
+    nsfwDescription = [charRow.appearance, charRow.adult_profile].filter(Boolean).join('\n\n') || charRow.name || '';
+  }
+
+  const styleEn = (mergedCfg.style.default_style_en || mergedCfg.style.default_style || '').trim();
+  const styleZh = (mergedCfg.style.default_style_zh || '').trim();
+  const polishedPromptNsfw = buildFourViewImagePrompt(nsfwDescription, styleEn, styleZh, {
+    variant: 'nsfw',
+    nsfwLevel: charRow.nsfw_level,
+  });
+
+  db.prepare('UPDATE characters SET polished_prompt_nsfw = ?, updated_at = ? WHERE id = ?').run(
+    polishedPromptNsfw, new Date().toISOString(), Number(characterId)
+  );
+
+  log.info('[NSFW四视图提示词] 生成并保存完成', { character_id: characterId, length: polishedPromptNsfw.length });
+  return {
+    ok: true,
+    polished_prompt: sfwPrompt,
+    polished_prompt_sfw: sfwPrompt,
+    polished_prompt_nsfw: polishedPromptNsfw,
+  };
 }
 
 async function generateCharacterFourViewImage(db, log, cfg, characterId, modelName, style, imageOptions = {}) {
   const charRow = db.prepare(
-    'SELECT id, drama_id, name, appearance, description, polished_prompt, negative_prompt FROM characters WHERE id = ? AND deleted_at IS NULL'
+    'SELECT id, drama_id, name, appearance, description, polished_prompt, polished_prompt_sfw, polished_prompt_nsfw, nsfw_level, adult_profile, image_url, local_path, ref_image, negative_prompt FROM characters WHERE id = ? AND deleted_at IS NULL'
   ).get(Number(characterId));
   if (!charRow) return { ok: false, error: 'character not found' };
   require('./imageModelSelection').projectId(db, { drama_id: imageOptions.drama_id, character_id: characterId });
@@ -543,11 +719,37 @@ async function generateCharacterFourViewImage(db, log, cfg, characterId, modelNa
   let mergedCfg = mergeCfgStyleWithDrama(cfg, dramaFull);
   mergedCfg = applyStyleOverrideToCfg(mergedCfg, style);
   let imagePrompt;
+  const wantNsfw = imageOptions.variant === 'nsfw' || imageOptions.target === 'nsfw';
+  const skipAiPolish = imageOptions?.skip_ai_polish === true || imageOptions?.skip_ai_polish === 1 || imageOptions?.skip_ai_polish === 'true';
 
-  if (charRow.polished_prompt && String(charRow.polished_prompt).trim()) {
-    // 直接使用已保存的提示词（用户可能已编辑过）
-    imagePrompt = String(charRow.polished_prompt).trim();
-    log.info('[四视图] 使用已保存的 polished_prompt，跳过文字AI', { character_id: characterId });
+  if (wantNsfw) {
+    if (!isCharacterNsfwEligible(charRow)) {
+      return { ok: false, error: '该角色未标记为 NSFW（suggestive/explicit），无需生成 NSFW 角色图' };
+    }
+    const styleEn = (mergedCfg.style.default_style_en || mergedCfg.style.default_style || '').trim();
+    const styleZh = (mergedCfg.style.default_style_zh || '').trim();
+    if (charRow.polished_prompt_nsfw && String(charRow.polished_prompt_nsfw).trim()) {
+      imagePrompt = String(charRow.polished_prompt_nsfw).trim();
+      log.info('[NSFW四视图] 使用已保存的 polished_prompt_nsfw', { character_id: characterId });
+    } else if (skipAiPolish) {
+      // 纯生图护栏：跳过文字AI，直接拼接外貌与成人档案，不回写 polished_prompt_nsfw
+      const fallbackNsfwText = [charRow.appearance, charRow.adult_profile].filter((s) => s && String(s).trim()).join('\n\n') || charRow.description || charRow.name || '';
+      imagePrompt = buildFourViewImagePrompt(fallbackNsfwText, styleEn, styleZh, {
+        variant: 'nsfw',
+        nsfwLevel: charRow.nsfw_level,
+      });
+      log.info('[NSFW四视图] skip_ai_polish 已开启，跳过文字AI直接拼接外貌与成人档案', { character_id: characterId });
+    } else {
+      const nsfwOut = await generateCharacterNsfwPromptOnly(db, log, cfg, characterId, modelName, style);
+      if (!nsfwOut?.ok || !nsfwOut?.polished_prompt_nsfw) {
+        return { ok: false, error: nsfwOut?.error || '生成 NSFW 提示词失败' };
+      }
+      imagePrompt = String(nsfwOut.polished_prompt_nsfw).trim();
+    }
+  } else if (String(charRow.polished_prompt_sfw || charRow.polished_prompt || '').trim()) {
+    // 直接使用已保存的 SFW 提示词（用户可能已编辑过），并剥离历史残留的 18+ 系统指令段（不影响 NSFW 分支）
+    imagePrompt = stripContentModeLeakage(String(charRow.polished_prompt_sfw || charRow.polished_prompt).trim());
+    log.info('[四视图] 使用已保存的 SFW 提示词，跳过文字AI', { character_id: characterId });
   } else {
     // 没有预生成提示词，临时生成（与 generateCharacterPromptOnly 同逻辑）
     let appearanceText = '';
@@ -559,35 +761,43 @@ async function generateCharacterFourViewImage(db, log, cfg, characterId, modelNa
       appearanceText = charRow.name || '';
     }
 
-    const systemPrompt = promptI18n.getRolePolishPrompt(mergedCfg);
-    const userPrompt = `角色名称：${charRow.name}\n\n角色描述：\n${appearanceText}`;
-
-    log.info('[四视图] Step1 开始生成四视图提示词', { character_id: characterId, name: charRow.name });
-
-    let fourViewDescription;
-    try {
-      fourViewDescription = await aiClient.generateText(db, log, 'text', userPrompt, systemPrompt, {
-        scene_key: 'role_image_polish',
-        model: modelName || undefined,
-        max_tokens: 4000,
-      });
-    } catch (err) {
-      log.error('[四视图] Step1 文本AI失败，降级为直接使用外貌描述', { error: err.message });
-      fourViewDescription = appearanceText;
-    }
-
     const styleEn = (mergedCfg.style.default_style_en || mergedCfg.style.default_style || '').trim();
     const styleZh = (mergedCfg.style.default_style_zh || '').trim();
-    imagePrompt = buildFourViewImagePrompt(fourViewDescription, styleEn, styleZh);
+    if (skipAiPolish) {
+      // 纯生图护栏：跳过文字AI，直接拼接外貌与画风，不回写 polished_prompt 避免污染预生成字段
+      imagePrompt = buildFourViewImagePrompt(appearanceText, styleEn, styleZh, { variant: 'sfw' });
+      log.info('[四视图] skip_ai_polish 已开启，跳过文字AI直接拼接外貌描述', { character_id: characterId });
+    } else {
+      const systemPrompt = promptI18n.getRolePolishPrompt(mergedCfg);
+      const userPrompt = `角色名称：${charRow.name}\n\n角色描述：\n${appearanceText}`;
 
-    // 顺带保存，供下次复用
-    try {
-      db.prepare('UPDATE characters SET polished_prompt = ?, updated_at = ? WHERE id = ?').run(
-        imagePrompt, new Date().toISOString(), Number(characterId)
-      );
-    } catch (_) {}
+      log.info('[四视图] Step1 开始生成四视图提示词', { character_id: characterId, name: charRow.name });
 
-    log.info('[四视图] Step1 完成，开始Step2生图', { character_id: characterId });
+      let fourViewDescription;
+      try {
+        fourViewDescription = await aiClient.generateText(db, log, 'text', userPrompt, systemPrompt, {
+          scene_key: 'role_image_polish',
+          model: modelName || undefined,
+          dramaId: charRow.drama_id,
+          skipContentMode: true,
+          max_tokens: 4000,
+        });
+      } catch (err) {
+        log.error('[四视图] Step1 文本AI失败，降级为直接使用外貌描述', { error: err.message });
+        fourViewDescription = appearanceText;
+      }
+
+      imagePrompt = buildFourViewImagePrompt(fourViewDescription, styleEn, styleZh, { variant: 'sfw' });
+
+      // 顺带保存 SFW 与镜像字段，供下次复用
+      try {
+        db.prepare('UPDATE characters SET polished_prompt = ?, polished_prompt_sfw = ?, updated_at = ? WHERE id = ?').run(
+          imagePrompt, imagePrompt, new Date().toISOString(), Number(characterId)
+        );
+      } catch (_) {}
+
+      log.info('[四视图] Step1 完成，开始Step2生图', { character_id: characterId });
+    }
   }
 
   const userNeg = imageClient.resolveAssetUserNegativeForApi(modelName, charRow.negative_prompt);
@@ -601,9 +811,13 @@ async function generateCharacterFourViewImage(db, log, cfg, characterId, modelNa
     quality: 'standard',
     provider: 'openai',
     user_negative_prompt: userNeg || undefined,
+    ...(wantNsfw ? { variant: 'nsfw', target: 'nsfw' } : {}),
   });
 
-  log.info('[四视图] Step2 图片生成任务已提交', { character_id: characterId, image_gen_id: imageGen?.id });
+  log.info(wantNsfw ? '[NSFW四视图] Step2 图片生成任务已提交' : '[四视图] Step2 图片生成任务已提交', {
+    character_id: characterId,
+    image_gen_id: imageGen?.id,
+  });
 
   return { ok: true, image_generation: imageGen };
 }
@@ -628,7 +842,7 @@ async function extractAppearanceFromImage(db, log, cfg, characterId) {
   const { isRefusalResponse } = require('./aiClient');
   let appearance;
   try {
-    appearance = await generateTextWithVision(db, log, 'text', userPrompt, systemPrompt, imgSrc, { max_tokens: 2000 });
+    appearance = await generateTextWithVision(db, log, 'text', userPrompt, systemPrompt, imgSrc, { max_tokens: 2000, skipContentMode: true });
   } catch (err) {
     log.error('[extractAppearanceFromImage] AI 调用失败', { characterId, error: err.message });
     const errMsg = /image|vision|visual|multimodal/i.test(err.message)
@@ -1064,6 +1278,9 @@ module.exports = {
   batchGenerateCharacterImages,
   generateCharacterFourViewImage,
   generateCharacterPromptOnly,
+  generateCharacterNsfwPromptOnly,
+  isCharacterNsfwEligible,
+  stripContentModeLeakage,
   extractAppearanceFromImage,
   registerCharacterJimengMaterialAsset,
   refreshCharacterJimengMaterialAsset,

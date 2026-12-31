@@ -3,10 +3,14 @@ const models = require('../services/videoModelSelection');
 const hybrid = require('../services/hybridVideoService');
 const cost = require('../services/costEngine');
 const comfy = require('../services/comfyVideoProvider');
+const tela = require('../services/telaVideoProvider');
 function mount(router,db,log) {
   const route = fn=>async(req,res)=>{
     try { response.success(res,await fn(req)); }
-    catch(err) { response.error(res,err.status || (err.message==='ComfyUI Offline' ? 503 : 400),'HYBRID_VIDEO_ERROR',err.message); }
+    catch(err) {
+      const offline = err.message==='ComfyUI Offline' || /Tela 未安装|Tela 环境检查未通过/.test(err.message || '');
+      response.error(res,err.status || (offline ? 503 : 400),'HYBRID_VIDEO_ERROR',err.message);
+    }
   };
   router.get('/hybrid-video/models',route(()=>models.catalog(db)));
   router.get('/hybrid-video/state',route(req=>{
@@ -19,6 +23,8 @@ function mount(router,db,log) {
   router.get('/hybrid-video/settings',route(()=>({settings:cost.settings(db),prices:cost.prices(db),mapping:comfy.loadTemplate().mapping})));
   router.put('/hybrid-video/settings',route(req=>db.transaction(()=>({settings:cost.saveSettings(db,req.body.settings || {}),prices:req.body.prices ? cost.savePrices(db,req.body.prices) : cost.prices(db)}))()));
   router.post('/hybrid-video/connection',route(async()=>{const base=cost.settings(db).comfy_url; const status=await comfy.connection(base); await comfy.validateNodes(base); return status;}));
+  router.get('/hybrid-video/tela/doctor',route(()=>tela.doctor(cost.settings(db).tela)));
+  router.post('/hybrid-video/tela/connection',route(()=>tela.checkAvailable(cost.settings(db).tela)));
   router.get('/hybrid-video/queue',route(()=>comfy.request(cost.settings(db).comfy_url,'/queue')));
   router.get('/hybrid-video/history',route(req=>db.prepare('SELECT * FROM video_generations WHERE episode_id = ? AND deleted_at IS NULL ORDER BY id DESC LIMIT 200').all(Number(req.query.episode_id))));
   router.put('/hybrid-video/selection',route(req=>{models.select(db,req.body);return {saved:true};}));

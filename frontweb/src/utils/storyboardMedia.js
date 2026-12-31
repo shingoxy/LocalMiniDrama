@@ -1,5 +1,5 @@
-import { assetImageUrl } from './mediaUrl'
-import { parseDramaMetadata } from './canvasLayout'
+import { assetImageUrl } from './mediaUrl.js'
+import { parseDramaMetadata } from './canvasLayout.js'
 
 export function dramaUsesFirstLastFrame(drama) {
   const meta = parseDramaMetadata(drama?.metadata)
@@ -40,6 +40,9 @@ export function resolveSbFirstImageRecord(sb, imagesBySbId) {
   }
   const typed = images.find((i) => i.frame_type === 'storyboard_first')
   if (typed) return typed
+  // 兼容历史 frame_type 为空或简写为 first 的记录，绝不把尾帧误当首帧
+  const fallbackFirst = images.find((i) => !i.frame_type || i.frame_type === 'first' || i.frame_type === 'first_frame')
+  if (fallbackFirst) return fallbackFirst
   if (sb.local_path || sb.image_url) {
     return {
       id: sb.first_frame_image_id,

@@ -79,10 +79,13 @@ test('Veo download sends its key to Google and removes it on a CDN redirect', as
   const oldConfig = configModule.loadConfig;
   const oldCall = videoClient.callVideoApi;
   const oldFetch = global.fetch;
+  const remoteUrlGuard = require('../src/utils/remoteUrlGuard');
+  const oldLookup = remoteUrlGuard.defaultDeps.lookup;
   let downloads = 0;
   try {
     require('../src/db/migrate').runMigrationsAndEnsure(db);
-    // 该测试用 mock global.fetch 单独验证直连重定向时的认证头剥离
+    // 该测试用 mock global.fetch + 公网 DNS 结果单独验证直连重定向时的认证头剥离
+    remoteUrlGuard.defaultDeps.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
     require('../src/services/googleProxyService').saveConfig(db, { enabled: false });
     aiConfigService.createConfig(db, quiet, { name: 'test', service_type: 'video', provider: 'gemini', api_protocol: 'gemini', base_url: 'https://generativelanguage.googleapis.com', model: ['veo-3.1-generate-preview'], api_key: 'synthetic-download-secret' });
     db.prepare('INSERT INTO video_generations (drama_id, provider, model, prompt, status, created_at) VALUES (1, ?, ?, ?, ?, ?)').run('gemini', 'veo-3.1-generate-preview', 'test', 'pending', new Date().toISOString());
@@ -104,6 +107,7 @@ test('Veo download sends its key to Google and removes it on a CDN redirect', as
     assert.ok(result.local_path);
   } finally {
     configModule.loadConfig = oldConfig; videoClient.callVideoApi = oldCall; global.fetch = oldFetch;
+    remoteUrlGuard.defaultDeps.lookup = oldLookup;
     db.close();
     assert.ok(path.resolve(storage).startsWith(path.resolve(os.tmpdir()) + path.sep));
     assert.ok(path.basename(storage).startsWith('lmd-auth-test-'));
@@ -168,4 +172,143 @@ test('AI config list omits credentials while server keeps its saved key', () => 
     assert.equal(payload.data[0].has_api_key, true);
     assert.equal(aiConfigService.getConfig(db, 1).api_key, 'synthetic-list-secret');
   } finally { db.close(); }
+});
+
+test('AI config get/create/update redact secrets, preserve blank updates, and proxies resolve config_id', async () => {
+  await withServer(async (req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url.startsWith('/api/business/v1/assets')) {
+      assert.equal(req.headers.authorization, 'Bearer synthetic-hub-token');
+      return res.end(JSON.stringify({ items: [], has_more: false }));
+    }
+    assert.equal(req.headers.authorization, 'Bearer synthetic-ark-key');
+    return res.end(JSON.stringify({ Result: { Items: [] } }));
+  }, async (base) => {
+    const db = new Database(':memory:');
+    try {
+      require('../src/db/migrate').runMigrationsAndEnsure(db);
+      const routes = require('../src/routes/aiConfig')(db, quiet, {});
+      const callRoute = async (fn, req) => {
+        let statusCode = 200;
+        let body;
+        const res = {
+          status(code) { statusCode = code; return this; },
+          json(val) { body = val; return this; },
+        };
+        await fn(req, res);
+        return { statusCode, body };
+      };
+
+      // create 脱敏 api_key 与 settings 内嵌密钥
+      const created = await callRoute(routes.create, {
+        body: {
+          service_type: 'video',
+          name: 'Kling test',
+          provider: 'kling',
+          api_protocol: 'kling_omni',
+          base_url: base,
+          api_key: 'synthetic-api-secret',
+          model: ['kling-o1'],
+          settings: JSON.stringify({ kling_access_key: 'ak-1', kling_secret_key: 'sk-secret-1' }),
+        },
+      });
+      assert.equal(created.statusCode, 201);
+      assert.equal(created.body.data.api_key, '');
+      assert.equal(created.body.data.has_api_key, true);
+      assert.equal(created.body.data.has_kling_access_key, true);
+      assert.equal(created.body.data.has_kling_secret_key, true);
+      assert.equal(JSON.parse(created.body.data.settings).kling_access_key, undefined);
+      assert.equal(JSON.parse(created.body.data.settings).kling_secret_key, undefined);
+      const id = created.body.data.id;
+
+      // get 脱敏
+      const fetched = await callRoute(routes.get, { params: { id: String(id) } });
+      assert.equal(fetched.body.data.api_key, '');
+      assert.equal(fetched.body.data.has_api_key, true);
+      assert.equal(fetched.body.data.has_kling_access_key, true);
+      assert.equal(fetched.body.data.has_kling_secret_key, true);
+      assert.equal(JSON.parse(fetched.body.data.settings).kling_access_key, undefined);
+
+      // update 留空不覆盖已有 api_key、kling_access_key 与 kling_secret_key
+      const updated = await callRoute(routes.update, {
+        params: { id: String(id) },
+        body: {
+          name: 'Kling updated',
+          api_key: '',
+          settings: JSON.stringify({}),
+        },
+      });
+      assert.equal(updated.body.data.api_key, '');
+      assert.equal(updated.body.data.has_api_key, true);
+      assert.equal(updated.body.data.has_kling_access_key, true);
+      assert.equal(updated.body.data.has_kling_secret_key, true);
+      assert.equal(JSON.parse(updated.body.data.settings).kling_access_key, undefined);
+      const saved = aiConfigService.getConfig(db, id);
+      assert.equal(saved.api_key, 'synthetic-api-secret');
+      assert.equal(JSON.parse(saved.settings).kling_access_key, 'ak-1');
+      assert.equal(JSON.parse(saved.settings).kling_secret_key, 'sk-secret-1');
+
+      // 纵深防御：传入 settings: null（未传 clear_*）时仍保留已有 AK/SK
+      const nullUpdated = await callRoute(routes.update, {
+        params: { id: String(id) },
+        body: { name: 'Kling null settings', settings: null },
+      });
+      assert.equal(nullUpdated.body.data.has_kling_access_key, true);
+      assert.equal(nullUpdated.body.data.has_kling_secret_key, true);
+      const afterNull = aiConfigService.getConfig(db, id);
+      assert.equal(JSON.parse(afterNull.settings).kling_access_key, 'ak-1');
+      assert.equal(JSON.parse(afterNull.settings).kling_secret_key, 'sk-secret-1');
+
+      // 显式传入 clear_* 标志才真正清空
+      const cleared = await callRoute(routes.update, {
+        params: { id: String(id) },
+        body: {
+          name: 'Kling cleared',
+          settings: null,
+          clear_kling_access_key: true,
+          clear_kling_secret_key: true,
+        },
+      });
+      assert.equal(cleared.body.data.has_kling_access_key, false);
+      assert.equal(cleared.body.data.has_kling_secret_key, false);
+      assert.equal(aiConfigService.getConfig(db, id).settings, null);
+
+      // jimeng2-list-assets 复用 config_id 密钥
+      const hub = await callRoute(routes.create, {
+        body: {
+          service_type: 'jimeng2_character_auth',
+          name: 'Hub',
+          provider: 'jimeng_material_api',
+          base_url: base,
+          api_key: 'synthetic-hub-token',
+          model: ['-'],
+        },
+      });
+      const hubRes = await callRoute(routes.listJimeng2MaterialAssets, {
+        body: { config_id: hub.body.data.id, base_url: base },
+      });
+      assert.equal(hubRes.statusCode, 200);
+
+      // model-ark-asset 复用 config_id 密钥
+      const ark = await callRoute(routes.create, {
+        body: {
+          service_type: 'model_ark_asset',
+          name: 'Ark',
+          provider: 'model_ark',
+          base_url: base,
+          api_key: 'synthetic-ark-key',
+          model: ['-'],
+          settings: JSON.stringify({ auth_mode: 'volc_sign', access_key_id: 'iam-ak', secret_access_key: 'iam-sk' }),
+        },
+      });
+      assert.equal(ark.body.data.has_access_key_id, true);
+      assert.equal(ark.body.data.has_secret_access_key, true);
+      assert.equal(JSON.parse(ark.body.data.settings).access_key_id, undefined);
+      assert.equal(JSON.parse(ark.body.data.settings).secret_access_key, undefined);
+      const arkRes = await callRoute(routes.modelArkAsset, {
+        body: { config_id: ark.body.data.id, base_url: base, action: 'ListAssetGroups', path_mode: 'flat', auth_mode: 'bearer' },
+      });
+      assert.equal(arkRes.statusCode, 200);
+    } finally { db.close(); }
+  });
 });

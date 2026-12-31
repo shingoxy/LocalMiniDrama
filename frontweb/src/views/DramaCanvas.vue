@@ -115,6 +115,14 @@
           size="small"
           :loading="episodeGenerating"
           :disabled="!filterEpisodeId || workflowRunning"
+          @click="batchPolishPrompts"
+        >
+          批量润色提示词
+        </el-button>
+        <el-button
+          size="small"
+          :loading="episodeGenerating"
+          :disabled="!filterEpisodeId || workflowRunning"
           @click="batchGenerateImages"
         >
           批量生图
@@ -628,6 +636,7 @@ const {
   episodeGenerating,
   episodeGenProgress,
   aiGenerateStoryboards,
+  batchPolishPrompts,
   batchGenerateImages,
   batchGenerateVideos,
 } = useCanvasEpisodeGenerate({

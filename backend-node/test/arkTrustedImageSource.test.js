@@ -17,6 +17,10 @@ function fixture(t) {
   const db = new Database(':memory:');
   require('../src/db/migrate').runMigrationsAndEnsure(db);
   t.after(() => db.close());
+  const remoteUrlGuard = require('../src/utils/remoteUrlGuard');
+  const prevLookup = remoteUrlGuard.defaultDeps.lookup;
+  remoteUrlGuard.defaultDeps.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+  t.after(() => { remoteUrlGuard.defaultDeps.lookup = prevLookup; });
   const storage = fs.mkdtempSync(path.join(os.tmpdir(), 'ark-image-source-'));
   fs.mkdirSync(path.join(storage, 'images'));
   fs.writeFileSync(path.join(storage, 'images/original.png'), Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jX1kAAAAASUVORK5CYII=', 'base64'));

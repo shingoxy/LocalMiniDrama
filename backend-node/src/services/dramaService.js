@@ -3,6 +3,7 @@
 const storageLayout = require('./storageLayout');
 const { resolveStylePreset } = require('../constants/generationStylePresets');
 const seedance2AssetGuards = require('../utils/seedance2AssetGuards');
+const { normalizeCharacterNsfw, resolveNsfwPatch } = require('../utils/nsfwProfile');
 
 /**
  * 清理 image_url：如果数据库中存储的是 base64 data URL，则返回 null。
@@ -164,17 +165,72 @@ function getDrama(db, dramaId, baseUrl) {
   ).all(drama.id);
   drama.props = props.map((p) => rowToProp(p));
   // Candidates are preview data; they must not become reference/main images until explicitly selected.
-  const candidates = db.prepare("SELECT id,character_id,scene_id,prop_id,image_url,local_path,generation_metadata FROM image_generations WHERE drama_id = ? AND engine = 'comfyui' AND model_key = 'local:qwen-image-2.1' AND status = 'completed' AND storyboard_id IS NULL AND deleted_at IS NULL ORDER BY id DESC").all(drama.id);
+  const candidates = db.prepare("SELECT id,character_id,scene_id,prop_id,image_url,local_path,generation_metadata FROM image_generations WHERE drama_id = ? AND engine = 'comfyui' AND model_key IN ('local:krea2', 'local:qwen-image-2.1') AND status = 'completed' AND storyboard_id IS NULL AND deleted_at IS NULL ORDER BY id DESC").all(drama.id);
   const latest = new Map();
+  const latestNsfw = new Map();
   for (const image of candidates) {
-    if ((!image.local_path && !image.image_url) || storageLayout.parseMetadata(image.generation_metadata).result_usage === 'selected') continue;
+    const meta = storageLayout.parseMetadata(image.generation_metadata);
+    if ((!image.local_path && !image.image_url) || meta.result_usage === 'selected') continue;
+    if (image.character_id && meta.target_slot === 'nsfw') {
+      const k = 'character_id:' + image.character_id;
+      if (!latestNsfw.has(k)) latestNsfw.set(k, { id: image.id, image_url: image.image_url, local_path: image.local_path, target_slot: 'nsfw' });
+      continue;
+    }
     for (const field of ['character_id', 'scene_id', 'prop_id']) if (image[field] && !latest.has(field + ':' + image[field])) latest.set(field + ':' + image[field], { id: image.id, image_url: image.image_url, local_path: image.local_path });
+  }
+  // 角色多 Seed 备选卡池：汇总已完成的角色图（不限模型），按 SFW / NSFW 分槽保留最多 20 张
+  const charPoolRows = db.prepare(
+    `SELECT id, character_id, image_url, local_path, seed, generation_metadata, created_at
+     FROM image_generations
+     WHERE drama_id = ? AND character_id IS NOT NULL AND status = 'completed'
+       AND storyboard_id IS NULL AND deleted_at IS NULL
+     ORDER BY id DESC`
+  ).all(drama.id);
+  const charSfwPool = new Map();
+  const charNsfwPool = new Map();
+  const charSeenPaths = new Map();
+  for (const img of charPoolRows) {
+    const src = img.local_path || img.image_url;
+    if (!src) continue;
+    const meta = storageLayout.parseMetadata(img.generation_metadata);
+    const isNsfwSlot = meta.target_slot === 'nsfw';
+    const poolMap = isNsfwSlot ? charNsfwPool : charSfwPool;
+    const seenKey = `${isNsfwSlot ? 'nsfw' : 'sfw'}:${img.character_id}`;
+    let seen = charSeenPaths.get(seenKey);
+    if (!seen) { seen = new Set(); charSeenPaths.set(seenKey, seen); }
+    if (seen.has(src)) continue;
+    let arr = poolMap.get(img.character_id);
+    if (!arr) { arr = []; poolMap.set(img.character_id, arr); }
+    if (arr.length >= 20) continue;
+    seen.add(src);
+    arr.push({
+      id: img.id,
+      image_url: sanitizeImageUrl(img.image_url),
+      local_path: img.local_path || null,
+      seed: img.seed ?? null,
+      ...(isNsfwSlot ? { target_slot: 'nsfw' } : {}),
+      created_at: img.created_at || null,
+    });
   }
   for (const group of [drama, ...drama.episodes]) {
     for (const [field, list] of [['character_id', group.characters], ['scene_id', group.scenes], ['prop_id', group.props]]) {
       for (const entity of list || []) {
         const candidate = latest.get(field + ':' + entity.id);
         if (candidate && (candidate.local_path || candidate.image_url) !== (entity.local_path || entity.image_url)) entity.image_candidate = candidate;
+        if (field === 'character_id') {
+          const nsfwCandidate = latestNsfw.get('character_id:' + entity.id);
+          if (nsfwCandidate && (nsfwCandidate.local_path || nsfwCandidate.image_url) !== (entity.nsfw_local_path || entity.nsfw_image_url)) entity.nsfw_image_candidate = nsfwCandidate;
+          const activeSfw = entity.local_path || entity.image_url || '';
+          const activeNsfw = entity.nsfw_local_path || entity.nsfw_image_url || '';
+          entity.image_candidates = (charSfwPool.get(entity.id) || []).map((item) => ({
+            ...item,
+            is_selected: !!activeSfw && (item.local_path || item.image_url) === activeSfw,
+          }));
+          entity.nsfw_image_candidates = (charNsfwPool.get(entity.id) || []).map((item) => ({
+            ...item,
+            is_selected: !!activeNsfw && (item.local_path || item.image_url) === activeNsfw,
+          }));
+        }
       }
     }
   }
@@ -342,6 +398,8 @@ function rowToEpisode(r) {
     title: r.title,
     script_content: r.script_content,
     description: r.description,
+    source_title: r.source_title ?? null,
+    source_content: r.source_content ?? null,
     duration: r.duration ?? 0,
     status: r.status || 'draft',
     video_url: r.video_url,
@@ -435,8 +493,23 @@ function rowToCharacter(r) {
     sort_order: r.sort_order ?? 0,
     error_msg: r.error_msg,
     polished_prompt: r.polished_prompt || null,
+    polished_prompt_sfw: r.polished_prompt_sfw || r.polished_prompt || null,
+    polished_prompt_nsfw: r.polished_prompt_nsfw || null,
+    nsfw_image_url: sanitizeImageUrl(r.nsfw_image_url),
+    nsfw_local_path: r.nsfw_local_path || null,
     negative_prompt: r.negative_prompt || null,
+    nsfw_level: r.nsfw_level || 'none',
+    adult_profile: r.adult_profile || null,
+    aliases: (() => {
+      try {
+        const parsed = JSON.parse(r.aliases || '[]');
+        return Array.isArray(parsed) ? parsed : [];
+      } catch (_) {
+        return [];
+      }
+    })(),
     four_view_image_url: r.four_view_image_url || null,
+    multi_seed: r.multi_seed == null ? null : Number(r.multi_seed),
     seedance2_asset: parseJsonColumn(r.seedance2_asset),
     seedance2_voice_asset: parseJsonColumn(r.seedance2_voice_asset),
     created_at: r.created_at,
@@ -452,6 +525,7 @@ function rowToScene(r) {
     time: r.time,
     prompt: r.prompt,
     polished_prompt: r.polished_prompt || null,
+    polished_prompt_single: r.polished_prompt_single || null,
     negative_prompt: r.negative_prompt || null,
     storyboard_count: r.storyboard_count ?? 1,
     image_url: sanitizeImageUrl(r.image_url),
@@ -583,11 +657,21 @@ function saveCharacters(db, log, dramaId, req) {
     const ep = db.prepare('SELECT 1 FROM episodes WHERE id = ? AND drama_id = ?').get(req.episode_id, did);
     if (!ep) return false;
   }
+  const { getStorageRoot, validateStoredLocalPath, createPathValidationError } = require('../utils/storagePathGuard');
+  const storageRoot = getStorageRoot();
   const characterIds = [];
   const chars = req.characters || [];
+  // 先全量校验传入的 local_path，避免部分写入后才拒绝
+  for (const char of chars) {
+    if (char && 'local_path' in char) {
+      const check = validateStoredLocalPath(char.local_path, storageRoot, { fieldName: 'local_path' });
+      if (!check.ok) throw createPathValidationError(check.error);
+      char.local_path = check.value;
+    }
+  }
   for (const char of chars) {
     if (char.id) {
-      const ex = db.prepare('SELECT id FROM characters WHERE id = ? AND drama_id = ?').get(char.id, did);
+        const ex = db.prepare('SELECT id, nsfw_level, adult_profile FROM characters WHERE id = ? AND drama_id = ?').get(char.id, did);
       if (ex) {
         characterIds.push(ex.id);
         // 只更新文本字段；image_url / local_path 仅在调用方显式传入时才覆盖，防止漏传字段清空已有图片
@@ -609,9 +693,21 @@ function saveCharacters(db, log, dramaId, req) {
         const imgSql = imgFields.length > 0 ? ', ' + imgFields.join(', ') : '';
         let setCore = 'name = ?, role = ?, description = ?, personality = ?, appearance = ?';
         const coreParams = [char.name, char.role ?? null, char.description ?? null, char.personality ?? null, char.appearance ?? null];
+        if ('aliases' in char) {
+          const aliases = Array.isArray(char.aliases)
+            ? char.aliases.map((a) => String(a || '').trim()).filter(Boolean)
+            : [];
+          setCore += ', aliases = ?';
+          coreParams.push(JSON.stringify(aliases));
+        }
         if ('negative_prompt' in char) {
           setCore += ', negative_prompt = ?';
           coreParams.push(char.negative_prompt ?? null);
+        }
+        const nsfwPatch = resolveNsfwPatch(ex, char);
+        if (!nsfwPatch.error && nsfwPatch.changed) {
+          setCore += ', nsfw_level = ?, adult_profile = ?';
+          coreParams.push(nsfwPatch.nsfw_level, nsfwPatch.adult_profile);
         }
         db.prepare(
           `UPDATE characters SET ${setCore}${imgSql}, updated_at = ? WHERE id = ?`
@@ -619,7 +715,7 @@ function saveCharacters(db, log, dramaId, req) {
         continue;
       }
     }
-    const byName = db.prepare('SELECT id FROM characters WHERE drama_id = ? AND name = ?').get(did, char.name);
+    const byName = db.prepare('SELECT id, nsfw_level, adult_profile FROM characters WHERE drama_id = ? AND name = ?').get(did, char.name);
     if (byName) {
       characterIds.push(byName.id);
       // 如果通过名字找到已存在的角色（包含软删除的），也要更新它的信息并复活
@@ -641,9 +737,21 @@ function saveCharacters(db, log, dramaId, req) {
       const imgSqlN = imgFieldsN.length > 0 ? ', ' + imgFieldsN.join(', ') : '';
       let setCoreN = 'role = ?, description = ?, personality = ?, appearance = ?';
       const coreParamsN = [char.role ?? null, char.description ?? null, char.personality ?? null, char.appearance ?? null];
+      if ('aliases' in char) {
+        const aliasesN = Array.isArray(char.aliases)
+          ? char.aliases.map((a) => String(a || '').trim()).filter(Boolean)
+          : [];
+        setCoreN += ', aliases = ?';
+        coreParamsN.push(JSON.stringify(aliasesN));
+      }
       if ('negative_prompt' in char) {
         setCoreN += ', negative_prompt = ?';
         coreParamsN.push(char.negative_prompt ?? null);
+      }
+      const nsfwPatchN = resolveNsfwPatch(byName, char);
+      if (!nsfwPatchN.error && nsfwPatchN.changed) {
+        setCoreN += ', nsfw_level = ?, adult_profile = ?';
+        coreParamsN.push(nsfwPatchN.nsfw_level, nsfwPatchN.adult_profile);
       }
       db.prepare(
         `UPDATE characters SET ${setCoreN}${imgSqlN}, updated_at = ?, deleted_at = NULL WHERE id = ?`
@@ -651,16 +759,17 @@ function saveCharacters(db, log, dramaId, req) {
       continue;
     }
     const now = new Date().toISOString();
+    const nsfw = normalizeCharacterNsfw(char, true);
     const info = db.prepare(
-      `INSERT INTO characters (drama_id, name, role, description, personality, appearance, image_url, local_path, negative_prompt, sort_order, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
-    ).run(did, char.name, char.role ?? null, char.description ?? null, char.personality ?? null, char.appearance ?? null, char.image_url ?? null, char.local_path ?? null, char.negative_prompt ?? null, now, now);
+      `INSERT INTO characters (drama_id, name, role, description, personality, appearance, image_url, local_path, negative_prompt, nsfw_level, adult_profile, aliases, sort_order, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
+    ).run(did, char.name, char.role ?? null, char.description ?? null, char.personality ?? null, char.appearance ?? null, char.image_url ?? null, char.local_path ?? null, char.negative_prompt ?? null, nsfw.nsfw_level, nsfw.adult_profile, JSON.stringify(Array.isArray(char.aliases) ? char.aliases : []), now, now);
     characterIds.push(info.lastInsertRowid);
   }
   if (req.episode_id && characterIds.length > 0) {
     db.prepare('DELETE FROM episode_characters WHERE episode_id = ?').run(req.episode_id);
-    const ins = db.prepare('INSERT OR IGNORE INTO episode_characters (episode_id, character_id) VALUES (?, ?)');
-    for (const cid of characterIds) ins.run(req.episode_id, cid);
+    const ins = db.prepare("INSERT OR IGNORE INTO episode_characters (episode_id, character_id, source, created_at) VALUES (?, ?, 'manual', ?)");
+    for (const cid of characterIds) ins.run(req.episode_id, cid, new Date().toISOString());
   }
   db.prepare('UPDATE dramas SET updated_at = ? WHERE id = ?').run(new Date().toISOString(), did);
   log.info('Characters saved', { drama_id: dramaId, count: chars.length });
@@ -686,14 +795,14 @@ function saveEpisodes(db, log, dramaId, req) {
     if (existing) {
       // 更新已有分集，保留 id
       db.prepare(
-        `UPDATE episodes SET title = ?, script_content = ?, description = ?, duration = ?, deleted_at = NULL, updated_at = ? WHERE id = ?`
-      ).run(ep.title || '', ep.script_content ?? null, ep.description ?? null, ep.duration ?? 0, now, existing.id);
+        `UPDATE episodes SET title = ?, script_content = ?, description = ?, duration = ?, source_title = COALESCE(?, source_title), source_content = COALESCE(?, source_content), deleted_at = NULL, updated_at = ? WHERE id = ?`
+      ).run(ep.title || '', ep.script_content ?? null, ep.description ?? null, ep.duration ?? 0, ep.source_title ?? null, ep.source_content ?? null, now, existing.id);
     } else {
       // 新增
       db.prepare(
-        `INSERT INTO episodes (drama_id, episode_number, title, script_content, description, duration, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'draft', ?, ?)`
-      ).run(did, num, ep.title || '', ep.script_content ?? null, ep.description ?? null, ep.duration ?? 0, now, now);
+        `INSERT INTO episodes (drama_id, episode_number, title, script_content, description, duration, source_title, source_content, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?)`
+      ).run(did, num, ep.title || '', ep.script_content ?? null, ep.description ?? null, ep.duration ?? 0, ep.source_title ?? null, ep.source_content ?? null, now, now);
     }
   }
 

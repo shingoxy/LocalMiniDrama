@@ -34,12 +34,14 @@ async function pollTaskSimple(taskId, options = {}) {
 export async function runImageStep(drama, sb, genOpts) {
   const prompt = sb.polished_prompt || sb.image_prompt || sb.description || sb.action || ''
   if (!prompt.trim()) throw new Error(`分镜 #${sb.storyboard_number ?? sb.id} 缺少图片提示词`)
+  const skipAiPolish = typeof localStorage === 'undefined' ? true : localStorage.getItem('lmd_skip_ai_on_image_gen') !== '0'
   const res = await imagesAPI.create({
     storyboard_id: sb.id,
     drama_id: drama.id,
     prompt,
     style: genOpts.style || undefined,
     aspect_ratio: genOpts.aspectRatio,
+    ...(skipAiPolish ? { skip_ai_polish: true } : {}),
   })
   if (res?.task_id) {
     const polled = await pollTaskSimple(res.task_id)

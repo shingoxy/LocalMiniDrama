@@ -1,4 +1,4 @@
-// Google API 专用代理约束与 HTTP/HTTPS CONNECT 隧道服务（零外部依赖）
+// Google API 与 Grok (xAI) 共享代理约束与 HTTP/HTTPS CONNECT 隧道服务（零外部依赖）
 const http = require('http');
 const https = require('https');
 const net = require('net');
@@ -20,7 +20,7 @@ const DEFAULT_CONFIG = Object.freeze({
 });
 
 const MISSING_PROXY_ERROR =
-  '访问 Google API 已默认约束必须走代理，请先在「AI 配置 → Google 代理」中配置代理地址并保存';
+  '访问 Google / Grok (xAI) API 已默认约束必须走代理，请先在「AI 配置 → Google / Grok 代理」中配置代理地址并保存';
 
 // 进程内缓存，供未显式传入 db 的底层请求函数读取；由启动加载与保存动作实时同步
 let runtimeConfig = { ...DEFAULT_CONFIG };
@@ -52,6 +52,26 @@ function isGoogleUrl(rawUrl) {
     host === 'google.com' ||
     host.endsWith('.google.com')
   );
+}
+
+/** 判断目标 URL 是否指向 xAI / Grok 域名（api.x.ai 及其子域） */
+function isXaiUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch (_) {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  const host = parsed.hostname.toLowerCase();
+  if (!host || isLocalHostname(host)) return false;
+  return host === 'x.ai' || host.endsWith('.x.ai');
+}
+
+/** 判断目标 URL 是否必须遵守共享代理约束（Google 或 Grok/xAI） */
+function isProxyTargetUrl(rawUrl) {
+  return isGoogleUrl(rawUrl) || isXaiUrl(rawUrl);
 }
 
 /** 注册代理密码与 Basic 认证串到日志脱敏集合 */
@@ -221,7 +241,7 @@ function saveConfig(db, input) {
   return toPublicConfig(next);
 }
 
-/** 解析当前应对 Google 请求生效的代理策略 */
+/** 解析当前应对 Google / Grok (xAI) 请求生效的代理策略 */
 function resolveGoogleProxy(db = null, overrideConfig = null) {
   const cfg = overrideConfig
     ? { ...DEFAULT_CONFIG, ...overrideConfig }
@@ -268,7 +288,7 @@ function formatProxyError(proxy, err) {
   if (lower.includes('self signed') || lower.includes('self_signed') || lower.includes('unable to verify')) {
     return new Error(`HTTPS 代理证书校验失败（${proxy.host}:${proxy.port}）：${msg}`);
   }
-  return new Error(`连接 Google 代理失败（${proxy.protocol}://${proxy.host}:${proxy.port}）：${msg}`);
+  return new Error(`连接代理失败（${proxy.protocol}://${proxy.host}:${proxy.port}）：${msg}`);
 }
 
 /** 建立到代理服务器的 HTTP/HTTPS CONNECT 隧道，返回已打通目标主机的原始 socket */
@@ -321,17 +341,17 @@ function openConnectTunnel(proxy, targetHost, targetPort, timeoutMs = DEFAULT_CO
 
     const timer = setTimeout(() => {
       req.destroy();
-      done(new Error(`连接 Google 代理超时（${proxy.protocol}://${proxy.host}:${proxy.port}，${timeoutMs}ms）`));
+      done(new Error(`连接代理超时（${proxy.protocol}://${proxy.host}:${proxy.port}，${timeoutMs}ms）`));
     }, timeoutMs);
 
     req.on('connect', (proxyRes, socket, head) => {
       if (proxyRes.statusCode === 407) {
         socket.destroy();
-        return done(new Error('Google 代理认证失败 (HTTP 407)，请检查代理用户名和密码'));
+        return done(new Error('代理认证失败 (HTTP 407)，请检查代理用户名和密码'));
       }
       if (proxyRes.statusCode !== 200) {
         socket.destroy();
-        return done(new Error(`Google 代理隧道建立失败 (HTTP ${proxyRes.statusCode})`));
+        return done(new Error(`代理隧道建立失败 (HTTP ${proxyRes.statusCode})`));
       }
       if (head && head.length > 0) {
         socket.unshift(head);
@@ -383,14 +403,14 @@ function createConnectProxyAgent(proxy, { isHttpsTarget = true, connectTimeoutMs
 }
 
 /**
- * 为 Node http/https.request 解析 Google 代理 Agent。
- * - 非 Google 目标：返回 undefined（保持直连或默认行为）
- * - Google 目标且约束开启但未配置代理：抛出明确错误，阻止直连
- * - Google 目标且已配置代理：返回专用 CONNECT Proxy Agent
+ * 为 Node http/https.request 解析 Google / Grok (xAI) 共享代理 Agent。
+ * - 非 Google/xAI 目标：返回 undefined（保持直连或默认行为）
+ * - Google/xAI 目标且约束开启但未配置代理：抛出明确错误，阻止直连
+ * - Google/xAI 目标且已配置代理：返回专用 CONNECT Proxy Agent
  */
 function getAgentForUrl(rawUrl, db = null, options = {}) {
   const forceProxy = Boolean(options.forceProxy);
-  if (!forceProxy && !isGoogleUrl(rawUrl)) return undefined;
+  if (!forceProxy && !isProxyTargetUrl(rawUrl)) return undefined;
 
   const resolved = resolveGoogleProxy(db, options.proxyConfig || null);
   if (resolved.mode === 'missing') {
@@ -479,7 +499,7 @@ function requestViaAgent(rawUrl, init = {}, agent, timeoutMs = 120000) {
 
     const timer = setTimeout(() => {
       req.destroy();
-      reject(new Error(`Google 代理请求超时 (${timeoutMs}ms)`));
+      reject(new Error(`代理请求超时 (${timeoutMs}ms)`));
     }, timeoutMs);
 
     req.on('error', (err) => {
@@ -493,9 +513,9 @@ function requestViaAgent(rawUrl, init = {}, agent, timeoutMs = 120000) {
 }
 
 /**
- * 面向 fetch 调用点的 Google 代理包装函数：
- * - 非 Google URL：直接透传 global.fetch
- * - Google URL：强制走已配置的 Google 代理（或未配置时抛出约束错误）
+ * 面向 fetch 调用点的共享代理包装函数：
+ * - 非 Google/xAI URL：直接透传 global.fetch
+ * - Google/xAI URL：强制走已配置的代理（或未配置时抛出约束错误）
  */
 async function fetchWithGoogleProxy(rawUrl, init = {}, db = null, options = {}) {
   const urlStr = typeof rawUrl === 'string' ? rawUrl : rawUrl.toString();
@@ -507,7 +527,7 @@ async function fetchWithGoogleProxy(rawUrl, init = {}, db = null, options = {}) 
   return requestViaAgent(urlStr, init, agent, timeoutMs);
 }
 
-/** 测试通过指定代理访问 Google API 的连通性（不消耗任何模型额度） */
+/** 测试通过指定代理访问目标 API 的连通性（不消耗任何模型额度） */
 async function testGoogleProxy(db, candidateInput = null, testOptions = {}) {
   const existing = getRawConfig(db);
   const candidate = candidateInput
@@ -542,7 +562,7 @@ async function testGoogleProxy(db, candidateInput = null, testOptions = {}) {
     status: res.status,
     latency_ms: latencyMs,
     proxy_summary: proxySummary,
-    message: `代理连通成功（Google 返回 HTTP ${res.status}，耗时 ${latencyMs}ms）`,
+    message: `代理连通成功（上游返回 HTTP ${res.status}，耗时 ${latencyMs}ms）`,
   };
 }
 
@@ -551,6 +571,8 @@ module.exports = {
   DEFAULT_CONFIG,
   MISSING_PROXY_ERROR,
   isGoogleUrl,
+  isXaiUrl,
+  isProxyTargetUrl,
   normalizeProxyInput,
   getRawConfig,
   getPublicConfig,

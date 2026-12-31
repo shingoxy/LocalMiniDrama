@@ -13,6 +13,9 @@ export const dramaAPI = {
   update(id, data) {
     return request.put(`/dramas/${id}`, data)
   },
+  updateContentMode(id, data) {
+    return request.put(`/dramas/${id}/content-mode`, data)
+  },
   delete(id) {
     return request.delete(`/dramas/${id}`)
   },

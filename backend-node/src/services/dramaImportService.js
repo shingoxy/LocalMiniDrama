@@ -15,13 +15,14 @@ function ensureDir(dir) {
 }
 
 /**
- * 解析 ZIP Buffer，返回 project.json 内容和媒体文件 Map
- * @returns {{ data: object, files: Map<string,Buffer> }}
+ * 解析 ZIP Buffer 或临时文件路径，返回 project.json 内容与按需读取的媒体文件读取器
+ * @param {Buffer|string} zipInput
+ * @returns {{ data: object, files: { get: (entryName: string) => Buffer|null } }}
  */
-function parseZip(zipBuffer) {
+function parseZip(zipInput) {
   let zip;
   try {
-    zip = new AdmZip(zipBuffer);
+    zip = new AdmZip(zipInput);
   } catch (e) {
     throw new Error('ZIP 文件损坏，无法解析');
   }
@@ -42,13 +43,15 @@ function parseZip(zipBuffer) {
     throw new Error('project.json 格式不正确：缺少 drama.title 字段');
   }
 
-  // 读取所有媒体文件到 Map
-  const files = new Map();
-  for (const entry of zip.getEntries()) {
-    if (!entry.isDirectory && entry.entryName !== 'project.json') {
-      files.set(entry.entryName, entry.getData());
-    }
-  }
+  // 按需读取单个条目，避免把整个 ZIP 内全部媒体一次性解压驻留内存
+  const files = {
+    get(entryName) {
+      if (!entryName) return null;
+      const entry = zip.getEntry(entryName);
+      if (!entry || entry.isDirectory || entry.entryName === 'project.json') return null;
+      return entry.getData();
+    },
+  };
 
   return { data, files };
 }
@@ -120,12 +123,12 @@ function saveExtraImages(storagePath, projectDir, category, files, zipPaths, pre
 
 /**
  * 导入 ZIP，创建剧集并还原所有数据
- * @param {Buffer} zipBuffer
+ * @param {Buffer|string} zipInput Buffer 或磁盘临时文件路径
  * @returns {{ drama_id: number, title: string }}
  */
-function importDrama(db, cfg, log, zipBuffer) {
+function importDrama(db, cfg, log, zipInput) {
   const storagePath = getStoragePath(cfg);
-  const { data, files } = parseZip(zipBuffer);
+  const { data, files } = parseZip(zipInput);
 
   const d = data.drama;
   const title = resolveTitle(db, d.title || '导入项目');

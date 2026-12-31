@@ -7,6 +7,7 @@ const safeJson = require('../utils/safeJson');
 const { safeParseAIJSON, extractJsonCandidate, repairTruncatedJsonArray, extractFirstArray } = safeJson;
 const loadConfig = require('../config').loadConfig;
 const angleService = require('./angleService');
+const { resolveEpisodeSourceText } = require('../utils/episodeSourceText');
 
 /**
  * 分镜专用 generateText 包装：
@@ -48,7 +49,7 @@ function dedupeStoryboardRowsByNumber(rows) {
 }
 
 async function generateTextForStoryboard(db, log, userPrompt, systemPrompt, options = {}) {
-  const { model, streamCallback, temperature = 0.7 } = options;
+  const { model, streamCallback, temperature = 0.7, dramaId, contentMode } = options;
 
   // max_tokens 超厂商上限时的降级重试由 aiClient.generateText 内部统一处理
   log.info('Storyboard generateText', { model: model || '(default)', max_tokens: DEFAULT_STORYBOARD_MAX_TOKENS });
@@ -58,6 +59,8 @@ async function generateTextForStoryboard(db, log, userPrompt, systemPrompt, opti
     temperature,
     max_tokens: DEFAULT_STORYBOARD_MAX_TOKENS,
     streamCallback,
+    dramaId,
+    contentMode,
   });
 }
 
@@ -69,6 +72,8 @@ function rowToScene(r) {
     location: r.location,
     time: r.time,
     prompt: r.prompt,
+    polished_prompt: r.polished_prompt || null,
+    polished_prompt_single: r.polished_prompt_single || null,
     storyboard_count: r.storyboard_count ?? 1,
     image_url: r.image_url,
     local_path: r.local_path,
@@ -867,9 +872,18 @@ async function processStoryboardGeneration(db, log, cfg, taskId, episodeId, mode
   const streamVideoRatio = cfg?.style?.default_video_ratio || '16:9';
   // 角色造型映射（#38）：流式增量入库同样需要，否则视频提示词丢失人物外貌
   const streamEpisode = db.prepare('SELECT drama_id FROM episodes WHERE id = ? AND deleted_at IS NULL').get(episodeIdNum);
+  const streamLinkedChars = streamEpisode?.drama_id
+    ? db.prepare(
+        `SELECT c.id, c.name, c.appearance FROM characters c
+         INNER JOIN episode_characters ec ON ec.character_id = c.id AND ec.episode_id = ?
+         WHERE c.drama_id = ? AND c.deleted_at IS NULL ORDER BY c.sort_order ASC, c.name ASC`
+      ).all(episodeIdNum, streamEpisode.drama_id)
+    : [];
   const characterAppearances = streamEpisode?.drama_id
     ? buildDramaCharacterAppearanceMap(
-        db.prepare('SELECT id, name, appearance FROM characters WHERE drama_id = ? AND deleted_at IS NULL ORDER BY name ASC').all(streamEpisode.drama_id)
+        streamLinkedChars.length > 0
+          ? streamLinkedChars
+          : db.prepare('SELECT id, name, appearance FROM characters WHERE drama_id = ? AND deleted_at IS NULL ORDER BY name ASC').all(streamEpisode.drama_id)
       )
     : {};
   const deriveOpts = {
@@ -897,6 +911,7 @@ async function processStoryboardGeneration(db, log, cfg, taskId, episodeId, mode
     // {"storyboards":[...]} 或产生乱码 key，改由 extractFirstArray 统一处理任意包装格式。
     const text = await generateTextForStoryboard(db, log, userPrompt, systemPrompt, {
       model: model || undefined,
+      dramaId: streamEpisode?.drama_id ?? null,
       // 每积累约 400 字符触发一次增量解析，尝试提前保存已完成的分镜
       streamCallback: (accumulated) => {
         if (accumulated.length - streamThrottle < 400) return;
@@ -1011,6 +1026,7 @@ async function processStoryboardGeneration(db, log, cfg, taskId, episodeId, mode
       try {
         contText = await generateTextForStoryboard(db, log, contPrompt, systemPrompt, {
           model: model || undefined,
+          dramaId: streamEpisode?.drama_id ?? null,
           streamCallback: (accumulated) => {
             if (accumulated.length - streamThrottle < 400) return;
             streamThrottle = accumulated.length;
@@ -1166,26 +1182,36 @@ function generateStoryboard(db, log, episodeId, model, style, storyboardCount, v
     effectiveShotDuration = null;
   }
 
-  let scriptContent = (episode.script_content && String(episode.script_content).trim())
-    ? String(episode.script_content)
-    : (episode.description && String(episode.description).trim())
-      ? String(episode.description)
-      : '';
+  const scriptContent = resolveEpisodeSourceText(episode);
   if (!scriptContent) {
     throw new Error('剧本内容为空，请先生成剧集内容');
   }
 
-  const characters = db.prepare(
-    'SELECT id, name FROM characters WHERE drama_id = ? AND deleted_at IS NULL ORDER BY name ASC'
-  ).all(episode.drama_id);
+  // 优先使用本集已关联的角色（全剧角色库在分集阶段只做关联复用，不重新提取）
+  let characters = db.prepare(
+    `SELECT c.id, c.name FROM characters c
+     INNER JOIN episode_characters ec ON ec.character_id = c.id AND ec.episode_id = ?
+     WHERE c.drama_id = ? AND c.deleted_at IS NULL ORDER BY c.sort_order ASC, c.name ASC`
+  ).all(Number(episodeId), episode.drama_id);
+  if (characters.length === 0) {
+    characters = db.prepare(
+      'SELECT id, name FROM characters WHERE drama_id = ? AND deleted_at IS NULL ORDER BY name ASC'
+    ).all(episode.drama_id);
+  }
   let characterList = '无角色';
   if (characters.length > 0) {
     characterList = '[' + characters.map((c) => `{"id": ${c.id}, "name": "${(c.name || '').replace(/"/g, '\\"')}"}`).join(', ') + ']';
   }
 
-  const scenes = db.prepare(
-    'SELECT id, location, time FROM scenes WHERE drama_id = ? AND deleted_at IS NULL ORDER BY location ASC, time ASC'
-  ).all(episode.drama_id);
+  // 优先使用本集已提取的场景；本集没有场景时回退全剧场景以兼容旧数据
+  let scenes = db.prepare(
+    'SELECT id, location, time FROM scenes WHERE episode_id = ? AND deleted_at IS NULL ORDER BY location ASC, time ASC'
+  ).all(Number(episodeId));
+  if (scenes.length === 0) {
+    scenes = db.prepare(
+      'SELECT id, location, time FROM scenes WHERE drama_id = ? AND deleted_at IS NULL ORDER BY location ASC, time ASC'
+    ).all(episode.drama_id);
+  }
   let sceneList = '无场景';
   if (scenes.length > 0) {
     sceneList = '[' + scenes.map((s) => `{"id": ${s.id}, "location": "${(s.location || '').replace(/"/g, '\\"')}", "time": "${(s.time || '').replace(/"/g, '\\"')}"}`).join(', ') + ']';

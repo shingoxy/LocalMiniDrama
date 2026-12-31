@@ -8,13 +8,16 @@ const { Transform } = require('stream');
 const sharp = require('sharp');
 const comfy = require('./comfyClient');
 const ImageRequestError = require('./imageRequestError');
-const KEYS = ['qwen_image_21_t2i', 'qwen_image_21_edit'];
+const KEYS = ['krea2_t2i', 'krea2_edit', 'qwen_image_21_t2i', 'qwen_image_21_edit'];
 function loadTemplate(key) {
   if (!KEYS.includes(key)) throw new ImageRequestError('本地图片工作流无效');
   const dir = path.resolve(__dirname, '../../configs/workflows');
   const workflow = JSON.parse(fs.readFileSync(path.join(dir, key + '.json'), 'utf8'));
   const mapping = JSON.parse(fs.readFileSync(path.join(dir, key + '.mapping.json'), 'utf8'));
-  for (const [name, f] of Object.entries(mapping.fields)) if (!workflow[f.node] || !(f.input in workflow[f.node].inputs)) throw new Error('图片 Mapping 无效: ' + name);
+  for (const [name, f] of Object.entries(mapping.fields)) {
+    if (!f) continue;
+    if (!workflow[f.node] || !(f.input in workflow[f.node].inputs)) throw new Error('图片 Mapping 无效: ' + name);
+  }
   return { workflow, mapping };
 }
 function dimensions(size, multiple) {
@@ -24,31 +27,76 @@ function dimensions(size, multiple) {
   if ([width, height].some(v => v < 256 || v > 4096 || v % multiple)) throw new ImageRequestError(`本地图片宽高须在 256–4096，且为 ${multiple} 的倍数；不会自动降分辨率`);
   return { width, height };
 }
+function kreaRefConfig(roleText) {
+  const role = String(roleText || '');
+  // 仅尾帧参考首帧时使用 full 锁定整帧构图与场景空间
+  if (/^first frame/i.test(role)) return { role: 'composition', reference_mode: 'full', weight: 1.0, resolution: 1024 };
+  // 人物与道具改用 context：由 Qwen3-VL 提取高分辨语义特征，不向 DiT 注入空间 token，避免复制设定表多格排版
+  if (/fixed identity|prop reference/i.test(role)) return { role: 'subject', reference_mode: 'context', weight: 0.85, resolution: 1024 };
+  if (/^scene/i.test(role)) return { role: 'composition', reference_mode: 'context', weight: 0.85, resolution: 1024 };
+  return { role: 'subject', reference_mode: 'context', weight: 0.85, resolution: 1024 };
+}
 function bindWorkflow(input) {
   const { workflow, mapping } = loadTemplate(input.workflow_key);
   const refs = input.references || [];
   if (refs.length > mapping.max_references) throw new Error('参考图超出工作流上限或该工作流不支持参考图编辑');
-  if (mapping.mode === 'edit' && !refs.length) throw new Error('Qwen 编辑需要参考图');
+  if (mapping.mode === 'edit' && !refs.length) throw new Error('本地参考编辑模式需要至少一张参考图');
   if (!Number.isSafeInteger(input.seed) || input.seed < 0) throw new Error('Seed 必须为非负安全整数');
   const size = dimensions(input.size, mapping.size_multiple);
-  const set = (name, value) => { const f = mapping.fields[name]; workflow[f.node].inputs[f.input] = value; };
+  const set = (name, value) => {
+    const f = mapping.fields[name];
+    if (!f) return;
+    workflow[f.node].inputs[f.input] = value;
+  };
   set('prompt', String(input.prompt || '')); set('negative_prompt', String(input.negative_prompt || ''));
   set('seed', input.seed); set('width', size.width); set('height', size.height); set('output', 'LocalMiniDrama/images/' + randomUUID());
-  refs.forEach((image, i) => {
-    const id = 'ref_' + (i + 1);
-    workflow[id] = { class_type: 'LoadImage', inputs: { image } };
-    if (mapping.first_reference_canvas && i === 0) return;
-    if (mapping.mode === 'edit') {
-      const resized = 'ref_resize_' + (i + 1);
-      workflow[resized] = { class_type: 'ImageScaleToTotalPixels', inputs: { image: [id, 0], upscale_method: 'lanczos', megapixels: 1, resolution_steps: 32 } };
-      workflow[mapping.reference_node].inputs[mapping.reference_input_prefix + (i + 1)] = [resized, 0];
-    } else workflow[mapping.reference_node].inputs[mapping.reference_input_prefix + (i + 1)] = [id, 0];
-  });
+  if (mapping.reference_style === 'krea_guider') {
+    delete workflow.ref_1;
+    delete workflow.krea_ref_1;
+    const targetInputs = workflow[mapping.reference_node].inputs;
+    for (const k of Object.keys(targetInputs)) {
+      if (k.startsWith(mapping.reference_input_prefix)) delete targetInputs[k];
+    }
+    refs.forEach((image, i) => {
+      const loadId = 'ref_' + (i + 1);
+      const refId = 'krea_ref_' + (i + 1);
+      const rc = kreaRefConfig(input.reference_roles?.[i]);
+      workflow[loadId] = { class_type: 'LoadImage', inputs: { image } };
+      workflow[refId] = {
+        class_type: 'FL_KreaReference',
+        inputs: {
+          image: [loadId, 0],
+          enabled: true,
+          role: rc.role,
+          weight: rc.weight,
+          resolution: rc.resolution,
+          start: 0,
+          end: 1,
+          fade: 0,
+          reference_mode: rc.reference_mode,
+        },
+      };
+      targetInputs[mapping.reference_input_prefix + i] = [refId, 0];
+    });
+  } else {
+    refs.forEach((image, i) => {
+      const id = 'ref_' + (i + 1);
+      workflow[id] = { class_type: 'LoadImage', inputs: { image } };
+      if (mapping.first_reference_canvas && i === 0) return;
+      if (mapping.mode === 'edit') {
+        const resized = 'ref_resize_' + (i + 1);
+        workflow[resized] = { class_type: 'ImageScaleToTotalPixels', inputs: { image: [id, 0], upscale_method: 'lanczos', megapixels: 1, resolution_steps: 32 } };
+        workflow[mapping.reference_node].inputs[mapping.reference_input_prefix + (i + 1)] = [resized, 0];
+      } else workflow[mapping.reference_node].inputs[mapping.reference_input_prefix + (i + 1)] = [id, 0];
+    });
+  }
   if (input.lora?.name) {
     if (input.purpose !== 'character' && !input.lora.character_id) throw new Error('角色 LoRA 必须明确关联人物');
     if (!Number.isFinite(input.lora.strength) || Math.abs(input.lora.strength) > 2) throw new Error('LoRA 强度须在 -2–2');
     workflow.identity_lora = { class_type: 'LoraLoaderModelOnly', inputs: { model: [mapping.model_node, 0], lora_name: input.lora.name, strength_model: input.lora.strength } };
-    workflow['6'].inputs.model = ['identity_lora', 0];
+    for (const nodeId of (mapping.model_consumers || ['6'])) {
+      workflow[nodeId].inputs.model = ['identity_lora', 0];
+    }
   }
   return { workflow, mapping, ...size };
 }

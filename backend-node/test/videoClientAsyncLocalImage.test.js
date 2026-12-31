@@ -141,4 +141,18 @@ describe('videoClient local image reads do not block the event loop', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('loadViduReferenceImageBuffer: rejects HTTP 200 text/html fallback responses', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lmd-storage-'));
+    t.mock.method(global, 'fetch', async () => new Response('<!DOCTYPE html><html></html>', {
+      status: 200,
+      headers: { 'content-type': 'text/html; charset=utf-8' },
+    }));
+    try {
+      const result = await loadViduReferenceImageBuffer(`${LOCAL_BASE}/static/missing.png`, null, dir, fakeLog, 1);
+      assert.equal(result, null);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

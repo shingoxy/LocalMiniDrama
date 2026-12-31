@@ -49,3 +49,5 @@ ai-configs*.json
 !backend-node/scripts/
 backend-node/scripts/*
 !backend-node/scripts/import-h3-workflow.cjs
+backend-node/_inspect_*.cjs
+backend-node/_counts.cjs
