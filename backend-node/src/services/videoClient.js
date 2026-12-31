@@ -7,6 +7,53 @@ const { uploadLocalImageToProxy, uploadToImageProxy } = require('./uploadService
 const imageClient = require('./imageClient');
 const { applyTrustedArkImages, logSeedanceImageSources } = require('./arkImageSource');
 const googleProxyService = require('./googleProxyService');
+const { resolveStorageInputToFile, resolveContainedStorageFile, safeDecodeStaticRel } = require('../utils/storagePathGuard');
+const { fetchSafeRemoteUrl } = require('../utils/remoteUrlGuard');
+
+const VIDEO_CLIENT_IMAGE_MIME_MAP = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+};
+const VIDEO_CLIENT_AUDIO_MIME_MAP = {
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.m4a': 'audio/mp4',
+  '.ogg': 'audio/ogg',
+};
+
+/**
+ * 在 storage_local_path 边界内异步读取本地媒体文件并返回 base64 data URL。
+ * 拒绝绝对路径、.. 路径穿越、符号链接逃逸与非本机远程 URL。
+ */
+async function readContainedStorageMedia(rawInput, files_base_url, storage_local_path, options = {}) {
+  const {
+    allowRelative = false,
+    defaultMime = 'image/jpeg',
+    mimeMap = VIDEO_CLIENT_IMAGE_MIME_MAP,
+  } = options;
+  const raw = String(rawInput || '').trim();
+  if (!raw || raw.startsWith('data:') || !storage_local_path) return null;
+  if (!allowRelative && !/^https?:\/\//i.test(raw) && !raw.startsWith('/static/')) {
+    const cleanBase = String(files_base_url || '').replace(/\/$/, '');
+    if (!cleanBase || !raw.startsWith(cleanBase)) return null;
+  }
+  const filePath = resolveStorageInputToFile(storage_local_path, raw, files_base_url || '', {
+    allowAbsolute: false,
+  });
+  if (!filePath) return null;
+  const buf = await fs.promises.readFile(filePath);
+  const ext = path.extname(filePath).toLowerCase();
+  const mime = mimeMap[ext] || defaultMime;
+  return {
+    filePath,
+    buffer: buf,
+    mime,
+    dataUrl: 'data:' + mime + ';base64,' + buf.toString('base64'),
+  };
+}
 const {
   clampToGeminiImageAspectRatio,
   clampToViduAspectRatio,
@@ -313,22 +360,19 @@ async function resolveImageInputForOmniLocalBase64(rawUrl, files_base_url, stora
   const raw = (rawUrl || '').trim();
   if (!raw) return null;
   if (raw.startsWith('data:')) return raw;
-  if (/localhost|127\.0\.0\.1/i.test(raw) && storage_local_path) {
-    const baseUrl = (files_base_url || '').replace(/\/$/, '');
-    const afterStatic = raw.split('/static/')[1] || (baseUrl ? raw.replace(baseUrl + '/', '').replace(baseUrl, '') : null);
-    const relPath = afterStatic ? afterStatic.replace(/^\//, '') : null;
-    if (relPath) {
-      const filePath = path.join(storage_local_path, relPath);
-      try {
-        const buf = await fs.promises.readFile(filePath);
-        const ext = path.extname(filePath).toLowerCase();
-        const mime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp' }[ext] || 'image/jpeg';
-        log.info('[KlingOmni] 图床失败兜底 → base64', { file: filePath, video_gen_id });
-        return 'data:' + mime + ';base64,' + buf.toString('base64');
-      } catch (e) {
-        if (e && e.code !== 'ENOENT') {
-          log.warn('[KlingOmni] 读本地图失败', { error: e.message, video_gen_id });
-        }
+  if ((/localhost|127\.0\.0\.1|\[::1\]/i.test(raw) || raw.startsWith('/static/')) && storage_local_path) {
+    try {
+      const media = await readContainedStorageMedia(raw, files_base_url, storage_local_path, {
+        allowRelative: false,
+        defaultMime: 'image/jpeg',
+      });
+      if (media) {
+        log.info('[KlingOmni] 图床失败兜底 → base64', { file: media.filePath, video_gen_id });
+        return media.dataUrl;
+      }
+    } catch (e) {
+      if (e && e.code !== 'ENOENT') {
+        log.warn('[KlingOmni] 读本地图失败', { error: e.message, video_gen_id });
       }
     }
   }
@@ -632,22 +676,14 @@ async function callVolcengineOmniVideoApi(config, log, opts) {
         i
       );
       if (!u) continue;
-      if (/localhost|127\.0\.0\.1/i.test(u) && storage_local_path && (files_base_url || '').match(/localhost|127\.0\.0\.1/i)) {
-        const baseUrl = (files_base_url || '').replace(/\/$/, '');
-        const afterStatic = u.split('/static/')[1] || (baseUrl ? u.replace(baseUrl + '/', '').replace(baseUrl, '') : null);
-        const relPath = afterStatic ? afterStatic.replace(/^\//, '') : null;
-        if (relPath) {
-          const filePath = path.join(storage_local_path, relPath);
-          try {
-            const buf = await fs.promises.readFile(filePath);
-            const ext = path.extname(filePath).toLowerCase();
-            const mime =
-              { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.bmp': 'image/bmp' }[
-                ext
-              ] || 'image/png';
-            u = 'data:' + mime + ';base64,' + buf.toString('base64');
-          } catch (_) {}
-        }
+      if ((/localhost|127\.0\.0\.1|\[::1\]/i.test(u) || u.startsWith('/static/')) && storage_local_path && (files_base_url || '').match(/localhost|127\.0\.0\.1|\[::1\]/i)) {
+        try {
+          const media = await readContainedStorageMedia(u, files_base_url, storage_local_path, {
+            allowRelative: false,
+            defaultMime: 'image/png',
+          });
+          if (media) u = media.dataUrl;
+        } catch (_) {}
       }
       const part = {
         type: 'image_url',
@@ -664,21 +700,16 @@ async function callVolcengineOmniVideoApi(config, log, opts) {
   if (opts.voice_reference_url) {
     let voiceUrl = String(opts.voice_reference_url).trim();
     if (voiceUrl) {
-      // 复用图片的本地文件转 base64 逻辑
-      if (/localhost|127\.0\.0\.1/i.test(voiceUrl) && storage_local_path && (files_base_url || '').match(/localhost|127\.0\.0\.1/i)) {
-        const baseUrl = (files_base_url || '').replace(/\/$/, '');
-        const afterStatic = voiceUrl.split('/static/')[1] || (baseUrl ? voiceUrl.replace(baseUrl + '/', '').replace(baseUrl, '') : null);
-        const relPath = afterStatic ? afterStatic.replace(/^\//, '') : null;
-        if (relPath) {
-          const filePath = path.join(storage_local_path, relPath);
-          try {
-            const buf = await fs.promises.readFile(filePath);
-            const ext = path.extname(filePath).toLowerCase();
-            const mime =
-              { '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.m4a': 'audio/mp4', '.ogg': 'audio/ogg' }[ext] || 'audio/mpeg';
-            voiceUrl = 'data:' + mime + ';base64,' + buf.toString('base64');
-          } catch (_) {}
-        }
+      // 复用受目录边界校验保护的本地音频转 base64 逻辑
+      if ((/localhost|127\.0\.0\.1|\[::1\]/i.test(voiceUrl) || voiceUrl.startsWith('/static/')) && storage_local_path && (files_base_url || '').match(/localhost|127\.0\.0\.1|\[::1\]/i)) {
+        try {
+          const media = await readContainedStorageMedia(voiceUrl, files_base_url, storage_local_path, {
+            allowRelative: false,
+            defaultMime: 'audio/mpeg',
+            mimeMap: VIDEO_CLIENT_AUDIO_MIME_MAP,
+          });
+          if (media) voiceUrl = media.dataUrl;
+        } catch (_) {}
       }
       body.content.push({
         type: 'audio_url',
@@ -1448,23 +1479,20 @@ async function callKlingVideoApi(config, log, opts) {
   if (rawImgUrl) {
     if (rawImgUrl.startsWith('data:')) {
       imageInput = rawImgUrl;
-    } else if (/localhost|127\.0\.0\.1/i.test(rawImgUrl) && storage_local_path) {
-      const baseUrl = (files_base_url || '').replace(/\/$/, '');
-      const afterStatic = rawImgUrl.split('/static/')[1] || (baseUrl ? rawImgUrl.replace(baseUrl + '/', '').replace(baseUrl, '') : null);
-      const relPath = afterStatic ? afterStatic.replace(/^\//, '') : null;
-      if (relPath) {
-        const filePath = require('path').join(storage_local_path, relPath);
-        try {
-          const buf = await fs.promises.readFile(filePath);
-          const ext = path.extname(filePath).toLowerCase();
-          const mime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp' }[ext] || 'image/jpeg';
-          imageInput = 'data:' + mime + ';base64,' + buf.toString('base64');
-          log.info('[Kling视频] 本地图片 → base64', { file: filePath, size_kb: Math.round(buf.length / 1024), video_gen_id });
-        } catch (e) {
-          if (e && e.code !== 'ENOENT') {
-            log.warn('[Kling视频] 读取本地图片失败', { error: e.message, video_gen_id });
-            imageInput = rawImgUrl;
-          }
+    } else if ((/localhost|127\.0\.0\.1|\[::1\]/i.test(rawImgUrl) || rawImgUrl.startsWith('/static/')) && storage_local_path) {
+      try {
+        const media = await readContainedStorageMedia(rawImgUrl, files_base_url, storage_local_path, {
+          allowRelative: false,
+          defaultMime: 'image/jpeg',
+        });
+        if (media) {
+          imageInput = media.dataUrl;
+          log.info('[Kling视频] 本地图片 → base64', { file: media.filePath, size_kb: Math.round(media.buffer.length / 1024), video_gen_id });
+        }
+      } catch (e) {
+        if (e && e.code !== 'ENOENT') {
+          log.warn('[Kling视频] 读取本地图片失败', { error: e.message, video_gen_id });
+          imageInput = rawImgUrl;
         }
       }
     } else {
@@ -1617,25 +1645,27 @@ async function callDashScopeVideoApi(config, log, opts) {
   async function toImageInput(value) {
     if (!value || !String(value).trim()) return null;
     const s = String(value).trim();
-    let relPath = null;
     if (s.startsWith('http://') || s.startsWith('https://')) {
       if (!isLocalhost || !storage_local_path) return s;
-      const afterStatic = s.split('/static/')[1] || (baseUrl ? s.replace(baseUrl + '/', '').replace(baseUrl, '') : null);
-      if (afterStatic) relPath = afterStatic.replace(/^\//, '');
-      else return s;
-    } else if (storage_local_path) {
-      relPath = s.replace(/^\//, '');
-    }
-    if (!relPath) return toPublicUrl(s);
-    const filePath = path.join(storage_local_path, relPath);
-    try {
-      const buf = await fs.promises.readFile(filePath);
-      const ext = path.extname(filePath).toLowerCase();
-      const mime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.bmp': 'image/bmp' }[ext] || 'image/png';
-      return 'data:' + mime + ';base64,' + buf.toString('base64');
-    } catch (e) {
+      try {
+        const media = await readContainedStorageMedia(s, files_base_url, storage_local_path, {
+          allowRelative: false,
+          defaultMime: 'image/png',
+        });
+        if (media) return media.dataUrl;
+      } catch (_) {}
       return toPublicUrl(s);
     }
+    if (storage_local_path) {
+      try {
+        const media = await readContainedStorageMedia(s, files_base_url, storage_local_path, {
+          allowRelative: true,
+          defaultMime: 'image/png',
+        });
+        if (media) return media.dataUrl;
+      } catch (_) {}
+    }
+    return toPublicUrl(s);
   }
 
   let url;
@@ -1675,7 +1705,7 @@ async function callDashScopeVideoApi(config, log, opts) {
   } else if (model === 'wanx2.1-vace-plus') {
     url = base + DASHSCOPE_VIDEO_GENERATION;
     const rawRefs = Array.isArray(reference_urls) ? reference_urls.filter(Boolean).slice(0, 3) : [];
-    const refs = rawRefs.map(toImageInput).filter(Boolean);
+    const refs = (await Promise.all(rawRefs.map(toImageInput))).filter(Boolean);
     if (refs.length === 0) return { error: 'wanx2.1-vace-plus ???????? 3 ??' };
     body = {
       model,
@@ -1685,7 +1715,7 @@ async function callDashScopeVideoApi(config, log, opts) {
   } else if (model === 'wan2.6-r2v-flash') {
     url = base + DASHSCOPE_VIDEO_GENERATION;
     const rawRefs = Array.isArray(reference_urls) ? reference_urls.filter(Boolean).slice(0, 5) : [];
-    const refs = rawRefs.map(toImageInput).filter(Boolean);
+    const refs = (await Promise.all(rawRefs.map(toImageInput))).filter(Boolean);
     if (refs.length === 0) return { error: 'wan2.6-r2v-flash ??????????? 5 ??' };
     body = {
       model,
@@ -1846,28 +1876,23 @@ async function loadImageAsOmniBase64Part(rawUrl, files_base_url, storage_local_p
     return null;
   }
   if (storage_local_path) {
-    const baseUrl = (files_base_url || '').replace(/\/$/, '');
-    let relPath = null;
-    if (/localhost|127\.0\.0\.1/i.test(imgUrl) || !/^https?:\/\//i.test(imgUrl)) {
-      const afterStatic = imgUrl.split('/static/')[1]
-        || (baseUrl && imgUrl.startsWith(baseUrl) ? imgUrl.slice(baseUrl.length) : imgUrl);
-      relPath = String(afterStatic || '').split(/[?#]/)[0].replace(/^\/+/, '');
-    }
-    if (relPath) {
-      const filePath = path.isAbsolute(relPath) ? relPath : path.join(storage_local_path, relPath);
-      try {
-        if (fs.existsSync(filePath)) {
-          const buf = await fs.promises.readFile(filePath);
-          const ext = path.extname(filePath).toLowerCase();
-          const mime_type = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp' }[ext] || 'image/jpeg';
-          return { type: 'image', data: buf.toString('base64'), mime_type };
-        }
-      } catch (_) {}
-    }
+    try {
+      const media = await readContainedStorageMedia(imgUrl, files_base_url, storage_local_path, {
+        allowRelative: true,
+        defaultMime: 'image/jpeg',
+      });
+      if (media) {
+        return { type: 'image', data: media.buffer.toString('base64'), mime_type: media.mime };
+      }
+    } catch (_) {}
   }
   if (/^https?:\/\//i.test(imgUrl)) {
     try {
-      const imgRes = await googleProxyService.fetchWithGoogleProxy(imgUrl, { method: 'GET' }, db, { timeoutMs: 60000 });
+      const imgRes = await fetchSafeRemoteUrl(
+        imgUrl,
+        { method: 'GET' },
+        { maxRedirects: 5, timeoutMs: 60000, db, useGoogleProxy: true }
+      );
       if (imgRes.ok) {
         const buf = Buffer.from(await imgRes.arrayBuffer());
         const ct = imgRes.headers.get('content-type') || 'image/jpeg';
@@ -2076,39 +2101,46 @@ async function callGeminiVideoApi(config, log, opts, db = null) {
     if (imgUrl.startsWith('data:')) {
       const m = imgUrl.match(/^data:([\w/]+);base64,(.+)$/);
       if (m) { imageB64 = m[2]; mimeType = m[1]; }
-    } else if ((files_base_url || '').match(/localhost|127\.0\.0\.1/i) && storage_local_path) {
-      const baseUrl = (files_base_url || '').replace(/\/$/, '');
-      const afterStatic = imgUrl.split('/static/')[1] || imgUrl.replace(baseUrl + '/', '').replace(baseUrl, '');
-      const relPath = afterStatic ? afterStatic.replace(/^\//, '') : null;
-      if (relPath) {
-        const { resolveContainedStorageFile, safeDecodeStaticRel } = require('../utils/storagePathGuard');
-        const decodedRel = safeDecodeStaticRel(relPath);
-        const filePath = decodedRel
-          ? resolveContainedStorageFile(storage_local_path, decodedRel.replace(/\//g, path.sep), {
-              allowAbsolute: false,
-              requireFile: true,
-            })
-          : null;
-        if (filePath) {
-          try {
-            const buf = await fs.promises.readFile(filePath);
-            const ext = path.extname(filePath).toLowerCase();
-            mimeType = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp' }[ext] || 'image/jpeg';
+    } else {
+      if ((/localhost|127\.0\.0\.1|\[::1\]/i.test(imgUrl) || imgUrl.startsWith('/static/')) && storage_local_path) {
+        try {
+          const media = await readContainedStorageMedia(imgUrl, files_base_url, storage_local_path, {
+            allowRelative: false,
+            defaultMime: 'image/jpeg',
+          });
+          if (media) {
+            imageB64 = media.buffer.toString('base64');
+            mimeType = media.mime;
+          }
+        } catch (_) {}
+      }
+      if (!imageB64 && /^https?:\/\//i.test(imgUrl)) {
+        try {
+          const imgRes = await fetchSafeRemoteUrl(
+            imgUrl,
+            { method: 'GET' },
+            { maxRedirects: 5, timeoutMs: 30000, db, useGoogleProxy: true }
+          );
+          if (imgRes.ok) {
+            const buf = Buffer.from(await imgRes.arrayBuffer());
+            const ct = imgRes.headers.get('content-type') || 'image/jpeg';
+            mimeType = ct.split(';')[0].trim();
             imageB64 = buf.toString('base64');
-          } catch (_) {}
+          } else {
+            log.warn('[Gemini] Failed to fetch reference image', {
+              status: imgRes.status,
+              url: imgUrl.slice(0, 200),
+              video_gen_id,
+            });
+          }
+        } catch (err) {
+          log.warn('[Gemini] Failed to load reference image', {
+            error: err && err.message ? err.message : String(err),
+            url: imgUrl.slice(0, 200),
+            video_gen_id,
+          });
         }
       }
-    } else {
-      try {
-        const { fetchSafeRemoteUrl } = require('../utils/remoteUrlGuard');
-        const imgRes = await fetchSafeRemoteUrl(imgUrl, { method: 'GET' }, { maxRedirects: 5, timeoutMs: 30000 });
-        if (imgRes.ok) {
-          const buf = Buffer.from(await imgRes.arrayBuffer());
-          const ct = imgRes.headers.get('content-type') || 'image/jpeg';
-          mimeType = ct.split(';')[0].trim();
-          imageB64 = buf.toString('base64');
-        }
-      } catch (_) {}
     }
     if (imageB64) {
       instance.image = { bytesBase64Encoded: imageB64, mimeType };
@@ -2829,6 +2861,7 @@ function normalizeAgnesVideo25Size(model, resolution) {
 
 /**
  * Agnes Video 2.5 / 2.5 Flash：OpenAI Videos 兼容参数（mode / seconds / size / aspect_ratio）
+ * keyframe 模式禁止传 aspect_ratio，成片画幅跟随输入图。
  */
 function buildAgnesVideo25Body({
   model,
@@ -2847,12 +2880,12 @@ function buildAgnesVideo25Body({
     prompt: prompt || '',
     seconds: normalizeAgnesVideo25Duration(duration),
     size: normalizeAgnesVideo25Size(model, resolution),
-    aspect_ratio: normalizeAgnesVideo25AspectRatio(aspect_ratio),
   };
   const refs = Array.isArray(resolvedRefs) ? resolvedRefs.filter(Boolean) : [];
   if (useOmniReference && refs.length) {
     const maxImages = flash ? 5 : 9;
     body.mode = 'reference';
+    body.aspect_ratio = normalizeAgnesVideo25AspectRatio(aspect_ratio);
     body.images = refs.slice(0, maxImages);
     return {
       body,
@@ -2866,6 +2899,7 @@ function buildAgnesVideo25Body({
     return { body, strategy: 'v25_keyframe' };
   }
   body.mode = 'text';
+  body.aspect_ratio = normalizeAgnesVideo25AspectRatio(aspect_ratio);
   return { body, strategy: 'v25_text' };
 }
 
@@ -3227,48 +3261,40 @@ async function callSoraVideoApi(config, log, opts) {
       } else {
         log.warn('[Sora] ???? base64 ??????', { video_gen_id });
       }
-    } else if (/localhost|127\.0\.0\.1/i.test(rawImgUrl)) {
-      // localhost URL ? ?????????
+    } else if (/localhost|127\.0\.0\.1|\[::1\]/i.test(rawImgUrl) || rawImgUrl.startsWith('/static/')) {
+      // localhost 或 /static/ URL → 仅允许在 storage_local_path 边界内读取，不回退到 fetch
       try {
-        const afterStatic = rawImgUrl.split('/static/')[1];
-        if (afterStatic && storage_local_path) {
-          const localFile = path.join(storage_local_path, afterStatic.replace(/^\//, ''));
-          let buf = null;
-          try {
-            buf = await fs.promises.readFile(localFile);
-          } catch (e) {
-            if (!e || e.code !== 'ENOENT') throw e;
-          }
-          if (buf) {
-            const ext = path.extname(localFile).toLowerCase();
-            const mimeMap = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp' };
-            imageMime = mimeMap[ext] || 'image/jpeg';
-            imageBuffer = buf;
-            imageFilename = path.basename(localFile);
-            log.info('[Sora] ????????', { file: localFile, size_kb: Math.round(imageBuffer.length / 1024), video_gen_id });
-          } else {
-            log.warn('[Sora] ??????????', { file: localFile, video_gen_id });
-          }
+        const media = await readContainedStorageMedia(rawImgUrl, files_base_url, storage_local_path, {
+          allowRelative: false,
+          defaultMime: 'image/jpeg',
+        });
+        if (media) {
+          imageMime = media.mime;
+          imageBuffer = media.buffer;
+          imageFilename = path.basename(media.filePath);
+          log.info('[Sora] 本地参考图已读取', { file: media.filePath, size_kb: Math.round(imageBuffer.length / 1024), video_gen_id });
+        } else {
+          log.warn('[Sora] 本地参考图不存在或超出素材目录', { url: rawImgUrl.slice(0, 120), video_gen_id });
         }
       } catch (e) {
-        log.warn('[Sora] ?????????', { error: e.message, video_gen_id });
+        log.warn('[Sora] 读取本地参考图失败', { error: e.message, video_gen_id });
       }
-    } else {
-      // ?? URL ? ??
+    } else if (/^https?:\/\//i.test(rawImgUrl)) {
+      // 远程 URL → 走统一 SSRF 防护下载
       try {
-        const dlRes = await fetch(rawImgUrl);
+        const dlRes = await fetchSafeRemoteUrl(rawImgUrl, { method: 'GET' }, { maxRedirects: 5, timeoutMs: 30000 });
         if (dlRes.ok) {
           const ct = (dlRes.headers.get('content-type') || '').split(';')[0].trim();
           imageMime = ct || 'image/jpeg';
           imageBuffer = Buffer.from(await dlRes.arrayBuffer());
           const ext = imageMime.split('/')[1]?.replace('jpeg', 'jpg') || 'jpg';
           imageFilename = `reference.${ext}`;
-          log.info('[Sora] ????????', { url: rawImgUrl, size_kb: Math.round(imageBuffer.length / 1024), video_gen_id });
+          log.info('[Sora] 远程参考图已下载', { url: rawImgUrl, size_kb: Math.round(imageBuffer.length / 1024), video_gen_id });
         } else {
-          log.warn('[Sora] ?????????', { status: dlRes.status, url: rawImgUrl, video_gen_id });
+          log.warn('[Sora] 远程参考图下载失败', { status: dlRes.status, url: rawImgUrl, video_gen_id });
         }
       } catch (e) {
-        log.warn('[Sora] ?????????', { error: e.message, video_gen_id });
+        log.warn('[Sora] 远程参考图下载异常', { error: e.message, video_gen_id });
       }
     }
   }
@@ -3417,31 +3443,24 @@ async function resolveJimengApiImageBuffer(rawUrl, files_base_url, storage_local
     }
     return null;
   }
-  if (/localhost|127\.0\.0\.1/i.test(raw) && storage_local_path) {
-    const baseUrl = (files_base_url || '').replace(/\/$/, '');
-    const afterStatic = raw.split('/static/')[1] || (baseUrl ? raw.replace(baseUrl + '/', '').replace(baseUrl, '') : null);
-    const relPath = afterStatic ? afterStatic.replace(/^\//, '') : null;
-    if (relPath) {
-      const filePath = path.join(storage_local_path, relPath);
-      try {
-        const buf = await fs.promises.readFile(filePath);
-        return { buffer: buf, filename: path.basename(filePath) || 'ref_' + index + '.jpg' };
-      } catch (e) {
-        if (e && e.code !== 'ENOENT') {
-          log.warn('[JimengAI] 读本地参考图失败', { error: e.message, video_gen_id, index });
-        }
+  if (storage_local_path) {
+    try {
+      const media = await readContainedStorageMedia(raw, files_base_url, storage_local_path, {
+        allowRelative: true,
+        defaultMime: 'image/jpeg',
+      });
+      if (media) {
+        return { buffer: media.buffer, filename: path.basename(media.filePath) || 'ref_' + index + '.jpg' };
+      }
+    } catch (e) {
+      if (e && e.code !== 'ENOENT') {
+        log.warn('[JimengAI] 读本地参考图失败', { error: e.message, video_gen_id, index });
       }
     }
   }
-  if (raw.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(raw)) {
-    try {
-      const buf = await fs.promises.readFile(raw);
-      return { buffer: buf, filename: path.basename(raw) || 'ref_' + index + '.jpg' };
-    } catch (_) {}
-  }
-  const isPublicHttp = /^https?:\/\//i.test(raw) && !/localhost|127\.0\.0\.1/i.test(raw);
+  const isPublicHttp = /^https?:\/\//i.test(raw) && !/localhost|127\.0\.0\.1|\[::1\]/i.test(raw);
   if (isPublicHttp) {
-    const res = await fetch(raw);
+    const res = await fetchSafeRemoteUrl(raw, { method: 'GET' }, { maxRedirects: 5, timeoutMs: 30000 });
     if (!res.ok) throw new Error('拉取参考图失败 HTTP ' + res.status);
     const ab = await res.arrayBuffer();
     return { buffer: Buffer.from(ab), filename: 'ref_' + index + '.jpg' };
@@ -3449,7 +3468,7 @@ async function resolveJimengApiImageBuffer(rawUrl, files_base_url, storage_local
   if (storage_local_path) {
     const proxyUrl = await uploadLocalImageToProxy(storage_local_path, raw, log, 'jimeng_ai_vg' + video_gen_id + '_' + index);
     if (proxyUrl) {
-      const res = await fetch(proxyUrl);
+      const res = await fetchSafeRemoteUrl(proxyUrl, { method: 'GET' }, { maxRedirects: 5, timeoutMs: 30000 });
       if (!res.ok) throw new Error('图床参考图拉取失败 HTTP ' + res.status);
       const ab = await res.arrayBuffer();
       return { buffer: Buffer.from(ab), filename: 'ref_' + index + '.jpg' };
@@ -4002,31 +4021,19 @@ async function resolveVolcClassicImage(rawUrl, files_base_url, storage_local_pat
   const baseIndicatesLocal = fb && /localhost|127\.0\.0\.1/i.test(fb);
   const urlIndicatesLocal = /localhost|127\.0\.0\.1/i.test(u);
 
-  if ((baseIndicatesLocal || urlIndicatesLocal) && storage_local_path) {
-    let rel = null;
-    const marker = '/static/';
-    const idx = u.toLowerCase().indexOf(marker);
-    if (idx >= 0) {
-      rel = u.slice(idx + marker.length).replace(/^\//, '').split('?')[0];
-    } else if (fb) {
-      rel = u.replace(fb + '/', '').replace(fb, '').replace(/^\//, '').split('?')[0];
-    } else if (!/^https?:\/\//i.test(u)) {
-      // 纯相对路径（来自 local_path 兜底）
-      rel = u.replace(/^\//, '').split('?')[0];
-    }
-    if (rel) {
-      const filePath = path.join(storage_local_path, rel);
-      try {
-        const buf = await fs.promises.readFile(filePath);
-        const ext = path.extname(filePath).toLowerCase();
-        const mime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.bmp': 'image/bmp' }[ext] || 'image/png';
-        const b64 = 'data:' + mime + ';base64,' + buf.toString('base64');
+  if ((baseIndicatesLocal || urlIndicatesLocal || u.startsWith('/static/')) && storage_local_path) {
+    try {
+      const media = await readContainedStorageMedia(u, files_base_url, storage_local_path, {
+        allowRelative: !/^https?:\/\//i.test(u),
+        defaultMime: 'image/png',
+      });
+      if (media) {
         if (log && log.info) {
-          log.info('[Volc] 本地首/尾帧已转为 base64 提交', { video_gen_id, role: roleHint, rel: rel.slice(0, 80) });
+          log.info('[Volc] 本地首/尾帧已转为 base64 提交', { video_gen_id, role: roleHint, file: path.basename(media.filePath) });
         }
-        return b64;
-      } catch (_) {}
-    }
+        return media.dataUrl;
+      }
+    } catch (_) {}
   }
   // 兜底返回原始值（中转或公网会处理）
   return u;
@@ -5169,4 +5176,7 @@ module.exports = {
   isXaiGrokVideoStyleModel,
   resolveVolcClassicImage,
   loadViduReferenceImageBuffer,
+  resolveJimengApiImageBuffer,
+  loadImageAsOmniBase64Part,
+  resolveImageInputForOmniLocalBase64,
 };

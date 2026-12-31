@@ -1,10 +1,177 @@
 // 统一的远程 URL SSRF 防护工具：DNS 解析判内网、逐跳重定向重校验、端点与 ComfyUI 地址安全检查
 const dns = require('dns');
+const http = require('http');
+const https = require('https');
 const net = require('net');
 
-// 可注入依赖对象，便于离线单测替换 lookup
+// 模块加载时捕获原生 fetch，用于区分生产直连（钉住 DNS IP）与单测 mock global.fetch
+const NATIVE_FETCH = globalThis.fetch;
+
+/** 生成钉住首次 DNS 校验 IP 的 lookup 回调，兼容 Node 24 的 all:true 调用约定 */
+function createPinnedLookup(pinnedAddr) {
+  return (_hostname, opts, cb) => {
+    if (typeof opts === 'function') {
+      cb = opts;
+      opts = {};
+    }
+    if (opts && opts.all) {
+      return cb(null, [{ address: pinnedAddr.address, family: pinnedAddr.family }]);
+    }
+    return cb(null, pinnedAddr.address, pinnedAddr.family);
+  };
+}
+
+/** 规范化请求头并确保 Host 头保留原始域名（避免 SNI/虚拟主机失配） */
+function normalizeRequestHeaders(rawHeaders, hostHeader) {
+  const out = {};
+  if (rawHeaders) {
+    if (typeof rawHeaders.forEach === 'function') {
+      rawHeaders.forEach((value, key) => {
+        out[key] = value;
+      });
+    } else if (Array.isArray(rawHeaders)) {
+      for (const entry of rawHeaders) {
+        if (Array.isArray(entry) && entry.length >= 2) {
+          out[entry[0]] = entry[1];
+        }
+      }
+    } else if (typeof rawHeaders === 'object') {
+      for (const [key, value] of Object.entries(rawHeaders)) {
+        if (value !== undefined) out[key] = value;
+      }
+    }
+  }
+  const hasHost = Object.keys(out).some((k) => k.toLowerCase() === 'host');
+  if (!hasHost && hostHeader) {
+    out.Host = hostHeader;
+  }
+  return out;
+}
+
+/**
+ * 通过 Node 原生 http/https 模块发起单跳请求，并钉住首次 DNS 校验得到的 IP。
+ * 返回与 fetch Response 兼容的对象。
+ */
+function requestWithPinnedAddress(parsed, init = {}, pinnedAddr = null, timeoutMs = 60000) {
+  return new Promise((resolve, reject) => {
+    const signal = init.signal || null;
+    if (signal?.aborted) {
+      return reject(signal.reason instanceof Error ? signal.reason : new Error('Request aborted'));
+    }
+
+    const mod = parsed.protocol === 'https:' ? https : http;
+    const method = String(init.method || 'GET').toUpperCase();
+    const headers = normalizeRequestHeaders(init.headers, parsed.host);
+
+    let bodyBuf = null;
+    if (init.body != null) {
+      if (Buffer.isBuffer(init.body)) bodyBuf = init.body;
+      else if (init.body instanceof Uint8Array) bodyBuf = Buffer.from(init.body);
+      else bodyBuf = Buffer.from(String(init.body), 'utf8');
+      const hasContentLength = Object.keys(headers).some((k) => k.toLowerCase() === 'content-length');
+      if (!hasContentLength) headers['Content-Length'] = bodyBuf.length;
+    }
+
+    const hostLiteral = normalizeHostname(parsed.hostname);
+    const reqOptions = {
+      hostname: parsed.hostname,
+      port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+      path: parsed.pathname + parsed.search,
+      method,
+      headers,
+      autoSelectFamily: false,
+      ...(pinnedAddr ? { lookup: createPinnedLookup(pinnedAddr) } : {}),
+      ...(parsed.protocol === 'https:' && !net.isIP(hostLiteral) ? { servername: parsed.hostname } : {}),
+    };
+
+    let settled = false;
+    let timer = null;
+    let req = null;
+
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+    const settleResolve = (val) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(val);
+    };
+    const settleReject = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    const onAbort = () => {
+      const err = signal.reason instanceof Error ? signal.reason : new Error('Request aborted');
+      req?.destroy(err);
+      settleReject(err);
+    };
+
+    req = mod.request(reqOptions, (res) => {
+      const respHeaders = new Headers();
+      for (const [k, v] of Object.entries(res.headers || {})) {
+        if (Array.isArray(v)) {
+          for (const item of v) respHeaders.append(k, item);
+        } else if (v !== undefined) {
+          respHeaders.set(k, String(v));
+        }
+      }
+      const status = res.statusCode || 0;
+      const makeResponse = (buf) => ({
+        ok: status >= 200 && status < 300,
+        status,
+        statusText: res.statusMessage || '',
+        headers: respHeaders,
+        async text() {
+          return buf.toString('utf8');
+        },
+        async json() {
+          return JSON.parse(buf.toString('utf8'));
+        },
+        async arrayBuffer() {
+          return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+        },
+      });
+
+      if (status >= 300 && status < 400 && res.headers.location) {
+        res.resume();
+        settleResolve(makeResponse(Buffer.alloc(0)));
+        return;
+      }
+
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => settleResolve(makeResponse(Buffer.concat(chunks))));
+      res.on('error', (err) => settleReject(err));
+    });
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    } else if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        req?.destroy();
+        settleReject(new Error(`Request timeout after ${timeoutMs}ms`));
+      }, timeoutMs);
+    }
+
+    req.on('error', (err) => settleReject(err));
+    if (bodyBuf) req.write(bodyBuf);
+    req.end();
+  });
+}
+
+// 可注入依赖对象，便于离线单测替换 lookup / pinnedRequest
 const defaultDeps = {
   lookup: dns.promises.lookup.bind(dns.promises),
+  pinnedRequest: requestWithPinnedAddress,
 };
 
 function normalizeHostname(hostname) {
@@ -274,14 +441,16 @@ async function fetchSafeRemoteUrl(rawUrl, init = {}, options = {}) {
     useGoogleProxy = false,
     getHeadersForUrl = null,
     allowLoopback = false,
+    forcePinnedHttp = false,
     lookup = defaultDeps.lookup,
+    pinnedRequest = defaultDeps.pinnedRequest,
   } = options;
 
   let target = rawUrl instanceof URL ? new URL(rawUrl.toString()) : new URL(String(rawUrl || ''));
   for (let hop = 0; hop <= maxRedirects; hop++) {
     const targetStr = target.toString();
     const skipDnsLookup = shouldSkipDnsForGoogleProxy(targetStr, db, useGoogleProxy);
-    await assertSafeRemoteUrl(targetStr, {
+    const { parsed, addresses } = await assertSafeRemoteUrl(targetStr, {
       allowLoopback,
       skipDnsLookup,
       lookup,
@@ -299,12 +468,20 @@ async function fetchSafeRemoteUrl(rawUrl, init = {}, options = {}) {
       reqInit.signal = AbortSignal.timeout(timeoutMs);
     }
 
-    let res;
+    let googleProxyService = null;
+    let proxyAgent = undefined;
     if (useGoogleProxy) {
-      const googleProxyService = require('../services/googleProxyService');
+      googleProxyService = require('../services/googleProxyService');
+      proxyAgent = googleProxyService.getAgentForUrl(targetStr, db);
+    }
+
+    let res;
+    if (proxyAgent) {
       res = await googleProxyService.fetchWithGoogleProxy(targetStr, reqInit, db, { timeoutMs });
-    } else {
+    } else if (!forcePinnedHttp && globalThis.fetch !== NATIVE_FETCH) {
       res = await fetch(targetStr, reqInit);
+    } else {
+      res = await pinnedRequest(parsed, reqInit, addresses[0] || null, timeoutMs);
     }
 
     if (res.status < 300 || res.status >= 400) {
@@ -337,6 +514,8 @@ module.exports = {
   isLoopbackHost,
   isMetadataOrLinkLocalHost,
   isDisallowedHostnameLiteral,
+  createPinnedLookup,
+  requestWithPinnedAddress,
   assertSafeRemoteUrl,
   assertSafeEndpointUrl,
   fetchSafeRemoteUrl,

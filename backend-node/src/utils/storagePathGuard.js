@@ -105,16 +105,20 @@ function resolveStorageInputToFile(storageRoot, localPathOrUrl, filesBaseUrl = '
 
   const cleanBase = filesBaseUrl ? String(filesBaseUrl).replace(/\/$/, '') : '';
   if (/^https?:\/\//i.test(raw)) {
+    let parsed;
+    try {
+      parsed = new URL(raw);
+    } catch (_) {
+      return null;
+    }
     let relRaw = null;
     if (cleanBase && (raw === cleanBase || raw.startsWith(cleanBase + '/'))) {
       relRaw = raw.slice(cleanBase.length).replace(/^\//, '');
-    } else {
-      let parsed;
-      try {
-        parsed = new URL(raw);
-      } catch (_) {
-        return null;
+      // 兼容 files_base_url 未带 /static 后缀但请求 URL 带 /static/ 前缀的情况
+      if (!/\/static$/i.test(cleanBase) && relRaw.startsWith('static/')) {
+        relRaw = relRaw.slice('static/'.length);
       }
+    } else {
       if (!isLoopbackHost(parsed.hostname)) return null;
       if (parsed.pathname.startsWith('/static/')) {
         relRaw = parsed.pathname.slice('/static/'.length);
@@ -137,6 +141,10 @@ function resolveStorageInputToFile(storageRoot, localPathOrUrl, filesBaseUrl = '
       allowAbsolute: false,
       requireFile: true,
     });
+  }
+
+  if (!allowAbsolute && (raw.startsWith('/') || raw.startsWith('\\') || path.isAbsolute(raw) || isWindowsAbsoluteOrUnc(raw))) {
+    return null;
   }
 
   const normalized = allowAbsolute && (path.isAbsolute(raw) || isWindowsAbsoluteOrUnc(raw))

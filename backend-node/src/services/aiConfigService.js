@@ -4,6 +4,13 @@ const path = require('path');
 const { registerSecret } = require('../utils/redactSecrets');
 const { normalizeMaterialHubToken } = require('./jimengMaterialHubService');
 const googleProxyService = require('./googleProxyService');
+const {
+  normalizeBearerApiKey,
+  normalizeOpenAiBaseUrl,
+  buildOpenAiChatUrl,
+  extractOpenAiErrorEnvelope,
+  isInactiveOpenAiModelItem,
+} = require('./openaiCompat');
 
 function normalizeApiKeyForService(serviceType, apiKey) {
   if (serviceType === 'jimeng2_character_auth' && apiKey != null) {
@@ -481,7 +488,7 @@ async function testConnection(opts, db = null) {
     const res = await fetch(chatUrl, {
       method: 'POST',
       redirect: 'manual',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + opts.api_key },
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + normalizeBearerApiKey(opts.api_key) },
       body: JSON.stringify(body),
     });
     if (res.status >= 300 && res.status < 400) {
@@ -507,7 +514,7 @@ async function testConnection(opts, db = null) {
     const res = await googleProxyService.fetchWithGoogleProxy(url, {
       method: 'POST',
       redirect: 'manual',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (opts.api_key || '') },
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + normalizeBearerApiKey(opts.api_key) },
       body: JSON.stringify(body),
     }, db);
     if (res.status >= 300 && res.status < 400) {
@@ -535,10 +542,13 @@ async function testConnection(opts, db = null) {
       redirect: 'manual',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: 'Bearer ' + (opts.api_key || ''),
+        Authorization: 'Bearer ' + normalizeBearerApiKey(opts.api_key),
       },
       body: JSON.stringify(body),
     });
+    if (res.status >= 300 && res.status < 400) {
+      throw new Error(`上游返回重定向 (${res.status})，已拒绝自动跟随`);
+    }
     // 401/403 = key 无效；其他状态（含 400 参数错误、429 限流等）表示已联通
     if (res.status === 401 || res.status === 403) {
       const text = await res.text();
@@ -566,9 +576,7 @@ async function testConnection(opts, db = null) {
   }
 
   // --- OpenAI / 默认：chat completions ---
-  endpoint = endpoint || '/chat/completions';
-  const path = endpoint.startsWith('/') ? endpoint : '/' + endpoint;
-  const url = base + path;
+  const url = buildOpenAiChatUrl(base, endpoint);
   let body = {
     model: model || 'gpt-3.5-turbo',
     messages: [{ role: 'user', content: 'Hello' }],
@@ -586,12 +594,15 @@ async function testConnection(opts, db = null) {
       redirect: 'manual',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: 'Bearer ' + (opts.api_key || ''),
+        Authorization: 'Bearer ' + normalizeBearerApiKey(opts.api_key),
       },
       body: JSON.stringify(body),
     },
     db
   );
+  if (res.status >= 300 && res.status < 400) {
+    throw new Error(`上游返回重定向 (${res.status})，已拒绝自动跟随`);
+  }
   if (!res.ok) {
     const text = await res.text();
     let errMsg = `请求失败: ${res.status}`;
@@ -604,6 +615,10 @@ async function testConnection(opts, db = null) {
     throw new Error(errMsg);
   }
   const data = await res.json().catch(() => ({}));
+  const softErr = extractOpenAiErrorEnvelope(data);
+  if (softErr) {
+    throw new Error(softErr);
+  }
   if (data.choices == null && data.error != null) {
     throw new Error(data.error.message || data.error || '接口返回错误');
   }
@@ -776,6 +791,9 @@ async function fetchAvailableModels(opts = {}, db = null) {
         db,
         { timeoutMs: 30000 }
       );
+      if (res.status >= 300 && res.status < 400) {
+        throw new Error(`上游返回重定向 (${res.status})，已拒绝自动跟随`);
+      }
       const raw = await res.text();
       if (!res.ok) {
         let msg = `拉取模型列表失败: HTTP ${res.status}`;
@@ -824,17 +842,21 @@ async function fetchAvailableModels(opts = {}, db = null) {
   }
 
   // OpenAI 兼容接口：GET {base}/models
-  const modelsUrl = /\/models$/i.test(base) ? base : `${base}/models`;
+  const cleanBase = normalizeOpenAiBaseUrl(base).replace(/\/(images\/generations|images\/edits|images|videos|audio\/speech)$/i, '');
+  const modelsUrl = /\/models$/i.test(cleanBase) ? cleanBase : `${cleanBase}/models`;
   const res = await googleProxyService.fetchWithGoogleProxy(
     modelsUrl,
     {
       method: 'GET',
       redirect: 'manual',
-      headers: { Authorization: 'Bearer ' + opts.api_key },
+      headers: { Authorization: 'Bearer ' + normalizeBearerApiKey(opts.api_key) },
     },
     db,
     { timeoutMs: 30000 }
   );
+  if (res.status >= 300 && res.status < 400) {
+    throw new Error(`上游返回重定向 (${res.status})，已拒绝自动跟随`);
+  }
   const raw = await res.text();
   if (!res.ok) {
     let msg = `拉取模型列表失败: HTTP ${res.status}`;
@@ -853,9 +875,14 @@ async function fetchAvailableModels(opts = {}, db = null) {
   } catch (_) {
     throw new Error('上游返回的模型列表不是有效的 JSON');
   }
+  const softErr = extractOpenAiErrorEnvelope(data);
+  if (softErr) {
+    throw new Error(softErr);
+  }
   const items = Array.isArray(data?.data) ? data.data : (Array.isArray(data?.models) ? data.models : []);
   const seen = new Map();
   for (const item of items) {
+    if (isInactiveOpenAiModelItem(item)) continue;
     const id = String(typeof item === 'string' ? item : (item?.id || item?.name || '')).trim();
     if (!id || seen.has(id)) continue;
     seen.set(id, {

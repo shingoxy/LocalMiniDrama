@@ -3,9 +3,10 @@ const fs = require('fs');
 const path = require('path');
 const https = require('https');
 const http = require('http');
+const net = require('net');
 const { randomUUID } = require('crypto');
 const { resolveStorageInputToFile } = require('../utils/storagePathGuard');
-const { assertSafeRemoteUrl } = require('../utils/remoteUrlGuard');
+const { assertSafeRemoteUrl, createPinnedLookup, normalizeHostname } = require('../utils/remoteUrlGuard');
 
 /**
  * 用 Node.js 原生 http/https 模块下载 URL 到 Buffer。
@@ -18,6 +19,7 @@ async function downloadBufferViaNodeHttp(url, timeoutMs = 30000, redirectCount =
   const pinnedAddr = addresses[0] || null;
   return new Promise((resolve, reject) => {
     const mod = parsed.protocol === 'https:' ? https : http;
+    const hostLiteral = normalizeHostname(parsed.hostname);
     const options = {
       hostname: parsed.hostname,
       port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
@@ -28,9 +30,11 @@ async function downloadBufferViaNodeHttp(url, timeoutMs = 30000, redirectCount =
         'Accept': 'image/*,*/*',
       },
       timeout: timeoutMs,
+      autoSelectFamily: false,
       ...(pinnedAddr ? {
-        lookup: (_hostname, _opts, cb) => cb(null, pinnedAddr.address, pinnedAddr.family),
+        lookup: createPinnedLookup(pinnedAddr),
       } : {}),
+      ...(parsed.protocol === 'https:' && !net.isIP(hostLiteral) ? { servername: parsed.hostname } : {}),
     };
     const req = mod.request(options, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {

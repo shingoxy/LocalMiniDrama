@@ -2,6 +2,7 @@
 const fs = require('fs');
 const path = require('path');
 const AdmZip = require('adm-zip');
+const { resolveContainedStorageFile, safeDecodeStaticRel } = require('../utils/storagePathGuard');
 
 const EXPORT_VERSION = '1.5';  // 1.4: 完整导出分镜图片历史（含首尾帧 first/last 绑定）、frame_prompts、layout_description 等，支持导入后恢复首尾帧模式数据
 
@@ -11,6 +12,7 @@ function getStoragePath(cfg) {
 }
 
 function safeReadFile(filePath) {
+  if (!filePath) return null;
   try {
     if (fs.existsSync(filePath)) return fs.readFileSync(filePath);
   } catch (_) {}
@@ -18,8 +20,17 @@ function safeReadFile(filePath) {
 }
 
 function localPathToAbs(storagePath, relPath) {
-  if (!relPath) return null;
-  return path.join(storagePath, relPath);
+  if (!relPath || typeof relPath !== 'string') return null;
+  const raw = relPath.trim();
+  if (!raw || /^https?:\/\//i.test(raw)) return null;
+  const candidate = raw.startsWith('/static/')
+    ? safeDecodeStaticRel(raw.slice('/static/'.length))
+    : raw;
+  if (!candidate) return null;
+  return resolveContainedStorageFile(storagePath, candidate.replace(/\//g, path.sep), {
+    allowAbsolute: false,
+    requireFile: true,
+  });
 }
 
 function extOf(relPath) {

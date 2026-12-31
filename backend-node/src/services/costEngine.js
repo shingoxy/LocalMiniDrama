@@ -61,14 +61,15 @@ function saveSettings(db, input) {
   if (isMetadataOrLinkLocalHost(comfyHost)) {
     throw new Error('ComfyUI 地址不允许指向云元数据、链路本地或未指定地址');
   }
-  if (isLoopbackHost(comfyHost)) {
-    const port = u.port ? Number(u.port) : (u.protocol === 'https:' ? 443 : 80);
-    if (port === getSelfServerPort()) {
-      throw new Error(`ComfyUI 地址不允许指向本服务自身端口 (${port})`);
-    }
-    if (port < 1024) {
-      throw new Error(`ComfyUI 地址不允许指向本机特权端口 (${port})`);
-    }
+  if (!isLoopbackHost(comfyHost)) {
+    throw new Error('ComfyUI 地址仅允许指向本机回环地址 (127.0.0.1 / localhost / ::1)');
+  }
+  const port = u.port ? Number(u.port) : (u.protocol === 'https:' ? 443 : 80);
+  if (port === getSelfServerPort()) {
+    throw new Error(`ComfyUI 地址不允许指向本服务自身端口 (${port})`);
+  }
+  if (port < 1024) {
+    throw new Error(`ComfyUI 地址不允许指向本机特权端口 (${port})`);
   }
   s.comfy_url = u.toString().replace(/\/$/, '');
   if (![1, 1.2, 1.5, 2].includes(Number(s.retry_multiplier))) throw new Error('Retry Multiplier 必须为 1/1.2/1.5/2');

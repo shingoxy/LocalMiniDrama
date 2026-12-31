@@ -279,8 +279,21 @@ test('remoteUrlGuard blocks DNS-resolved private IPs, redirect hops to internal 
   assert.equal(fetched[0].redirect, 'manual');
 
   const db = makeTempDb(t);
-  for (const bad of ['http://127.0.0.1:5679', 'http://127.0.0.1:80', 'http://127.0.0.1:8188/api', 'http://169.254.169.254:8188']) {
-    assert.throws(() => costEngine.saveSettings(db, { comfy_url: bad }));
+  for (const bad of [
+    'http://127.0.0.1:5679',
+    'http://127.0.0.1:80',
+    'http://127.0.0.1:8188/api',
+    'http://169.254.169.254:8188',
+    'http://192.168.1.10:8188',
+    'http://10.0.0.5:8188',
+    'http://172.16.0.8:8188',
+    'https://evil.example.com:8188',
+  ]) {
+    assert.throws(() => costEngine.saveSettings(db, { comfy_url: bad }), `must reject ${bad}`);
+  }
+  for (const okUrl of ['http://127.0.0.1:8188', 'http://localhost:8188', 'http://[::1]:8188']) {
+    const savedComfy = costEngine.saveSettings(db, { comfy_url: okUrl });
+    assert.equal(savedComfy.comfy_url, okUrl);
   }
 
   const aiConfigService = require('../src/services/aiConfigService');
@@ -365,4 +378,196 @@ test('POST /episodes/:episode_id/characters/extract uses real generation and imp
   form.append('file', new Blob(['not zip'], { type: 'text/plain' }), 'evil.exe');
   const badImport = await fetch(`http://127.0.0.1:${port}/api/v1/dramas/import`, { method: 'POST', body: form });
   assert.equal(badImport.status, 400);
+});
+
+test('videoClient blocks traversal, absolute paths, and SSRF redirects across Jimeng, Omni, Sora, and Volc', async (t) => {
+  const videoClient = require('../src/services/videoClient');
+  const remoteUrlGuard = require('../src/utils/remoteUrlGuard');
+  const aiConfigService = require('../src/services/aiConfigService');
+  const tmpParent = fs.mkdtempSync(path.join(os.tmpdir(), 'lmd-vc-sec-'));
+  const storageRoot = path.join(tmpParent, 'storage');
+  const outsideDir = path.join(tmpParent, 'outside');
+  fs.mkdirSync(path.join(storageRoot, 'images'), { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+  const okFile = path.join(storageRoot, 'images', 'ok.png');
+  const secretFile = path.join(outsideDir, 'secret.txt');
+  fs.writeFileSync(okFile, 'safe-img-bytes');
+  fs.writeFileSync(secretFile, 'TOP-SECRET-TOKEN');
+  const oldFetch = global.fetch;
+  const oldLookup = remoteUrlGuard.defaultDeps.lookup;
+  const db = makeTempDb(t);
+  t.after(() => {
+    global.fetch = oldFetch;
+    remoteUrlGuard.defaultDeps.lookup = oldLookup;
+    fs.rmSync(tmpParent, { recursive: true, force: true });
+  });
+
+  remoteUrlGuard.defaultDeps.lookup = async (host) => {
+    if (host === 'public-ref.test') return [{ address: '93.184.216.34', family: 4 }];
+    if (host === 'internal-hop.test') return [{ address: '127.0.0.1', family: 4 }];
+    return [{ address: '127.0.0.1', family: 4 }];
+  };
+  require('../src/services/googleProxyService').saveConfig(db, { enabled: false });
+
+  // 合法素材目录内文件仍正常读取
+  const okJimeng = await videoClient.resolveJimengApiImageBuffer('images/ok.png', 'http://127.0.0.1:5679/static', storageRoot, quiet, 1, 0);
+  assert.equal(okJimeng.buffer.toString(), 'safe-img-bytes');
+
+  const okOmni = await videoClient.loadImageAsOmniBase64Part('http://127.0.0.1:5679/static/images/ok.png', 'http://127.0.0.1:5679/static', storageRoot, db);
+  assert.equal(Buffer.from(okOmni.data, 'base64').toString(), 'safe-img-bytes');
+
+  // 绝对路径与穿越路径必须全部拦截
+  for (const bad of [secretFile, '../outside/secret.txt', '/static/../../outside/secret.txt', 'http://127.0.0.1:5679/static/../../outside/secret.txt']) {
+    assert.equal(await videoClient.resolveJimengApiImageBuffer(bad, 'http://127.0.0.1:5679/static', storageRoot, quiet, 2, 0), null, `Jimeng must reject ${bad}`);
+    assert.equal(await videoClient.loadImageAsOmniBase64Part(bad, 'http://127.0.0.1:5679/static', storageRoot, db), null, `Omni must reject ${bad}`);
+  }
+  const travUrl = 'http://127.0.0.1:5679/static/../../outside/secret.txt';
+  assert.equal(await videoClient.resolveImageInputForOmniLocalBase64(travUrl, 'http://127.0.0.1:5679/static', storageRoot, quiet, 3), travUrl);
+  assert.equal(await videoClient.resolveVolcClassicImage(travUrl, 'http://127.0.0.1:5679/static', storageRoot, quiet, 4, 'first_frame'), travUrl);
+
+  // 远程 302 跳转至云元数据/内网必须被拦截
+  const fetchedUrls = [];
+  global.fetch = async (url, init = {}) => {
+    fetchedUrls.push({ url: String(url), redirect: init.redirect });
+    if (String(url).startsWith('https://public-ref.test/')) {
+      return new Response('', { status: 302, headers: { location: 'http://169.254.169.254/latest/meta-data/' } });
+    }
+    if (String(url).includes('/videos')) {
+      return new Response(JSON.stringify({ id: 'sora-task-1', status: 'processing' }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    throw new Error('Unexpected fetch: ' + url);
+  };
+  await assert.rejects(
+    () => videoClient.resolveJimengApiImageBuffer('https://public-ref.test/a.png', 'http://127.0.0.1:5679/static', storageRoot, quiet, 5, 0),
+    /不安全|内网|回环/
+  );
+  assert.equal(await videoClient.loadImageAsOmniBase64Part('https://public-ref.test/a.png', 'http://127.0.0.1:5679/static', storageRoot, db), null);
+
+  // Sora: 拦截 /static/../../ 越界读盘，以及拦截远程 302 SSRF 跳转，不把秘密字节打进 multipart
+  aiConfigService.createConfig(db, quiet, {
+    service_type: 'video',
+    name: 'Sora Test',
+    provider: 'openai',
+    api_protocol: 'openai',
+    base_url: 'https://sora-upstream.test/v1',
+    api_key: 'sk-sora-test',
+    model: ['sora-2'],
+    default_model: 'sora-2',
+    is_default: true,
+    is_active: true,
+  });
+  let capturedSoraBodies = [];
+  global.fetch = async (url, init = {}) => {
+    if (String(url).startsWith('https://public-ref.test/')) {
+      return new Response('', { status: 302, headers: { location: 'http://internal-hop.test/secret' } });
+    }
+    if (String(url).includes('sora-upstream.test')) {
+      capturedSoraBodies.push(Buffer.from(init.body).toString('utf8'));
+      return new Response(JSON.stringify({ id: 'sora-ok' }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    throw new Error('Unexpected Sora fetch: ' + url);
+  };
+  await videoClient.callVideoApi(db, quiet, {
+    prompt: 'test',
+    model: 'sora-2',
+    image_url: travUrl,
+    files_base_url: 'http://127.0.0.1:5679/static',
+    storage_local_path: storageRoot,
+    video_gen_id: 6,
+  });
+  await videoClient.callVideoApi(db, quiet, {
+    prompt: 'test',
+    model: 'sora-2',
+    image_url: 'https://public-ref.test/sora.png',
+    files_base_url: 'http://127.0.0.1:5679/static',
+    storage_local_path: storageRoot,
+    video_gen_id: 7,
+  });
+  assert.equal(capturedSoraBodies.length, 2);
+  for (const body of capturedSoraBodies) {
+    assert.ok(!body.includes('TOP-SECRET-TOKEN'), 'outside file must never be leaked');
+    assert.ok(!body.includes('name="input_reference"'), 'blocked image must not be attached');
+  }
+});
+
+test('dramaExportService skips out-of-bounds local_path entries while keeping valid storage files', (t) => {
+  const AdmZip = require('adm-zip');
+  const { exportDrama } = require('../src/services/dramaExportService');
+  const tmpParent = fs.mkdtempSync(path.join(os.tmpdir(), 'lmd-export-sec-'));
+  const storageRoot = path.join(tmpParent, 'storage');
+  const outsideDir = path.join(tmpParent, 'outside');
+  fs.mkdirSync(path.join(storageRoot, 'characters'), { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+  fs.writeFileSync(path.join(storageRoot, 'characters', 'valid.png'), 'valid-char-bytes');
+  const secretPath = path.join(outsideDir, 'secret.txt');
+  fs.writeFileSync(secretPath, 'EXPORT-SECRET');
+  t.after(() => fs.rmSync(tmpParent, { recursive: true, force: true }));
+
+  const db = makeTempDb(t);
+  db.prepare('INSERT INTO dramas (id, title) VALUES (1, ?)').run('导出边界测试');
+  db.prepare('INSERT INTO characters (id, drama_id, name, local_path) VALUES (1, 1, ?, ?)').run('合法角色', 'characters/valid.png');
+  db.prepare('INSERT INTO characters (id, drama_id, name, local_path) VALUES (2, 1, ?, ?)').run('越界绝对路径', secretPath);
+  db.prepare('INSERT INTO characters (id, drama_id, name, local_path) VALUES (3, 1, ?, ?)').run('越界相对路径', '../outside/secret.txt');
+
+  const { buffer } = exportDrama(db, { storage: { local_path: storageRoot } }, quiet, 1);
+  const zip = new AdmZip(buffer);
+  const entryNames = zip.getEntries().map((e) => e.entryName);
+  assert.ok(entryNames.includes('media/characters/char_1.png'));
+  assert.ok(!entryNames.includes('media/characters/char_2.txt'));
+  assert.ok(!entryNames.includes('media/characters/char_3.txt'));
+});
+
+test('remoteUrlGuard pins first validated DNS IP and blocks rebinding across hops', async (t) => {
+  const remoteUrlGuard = require('../src/utils/remoteUrlGuard');
+
+  // 1) 真实 TCP 验证 requestWithPinnedAddress：使用不可解析域名并钉住 127.0.0.1，保留 Host 头
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ host: req.headers.host, url: req.url }));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const port = server.address().port;
+
+  const pinnedRes = await remoteUrlGuard.requestWithPinnedAddress(
+    new URL(`http://rebind.invalid:${port}/ok`),
+    { method: 'GET' },
+    { address: '127.0.0.1', family: 4 },
+    5000
+  );
+  assert.equal(pinnedRes.status, 200);
+  assert.deepEqual(await pinnedRes.json(), { host: `rebind.invalid:${port}`, url: '/ok' });
+
+  // 2) 验证 fetchSafeRemoteUrl 每跳只解析一次 DNS 并把首跳 IP 传给 pinnedRequest，第二跳切回内网被拦截
+  const lookupCalls = [];
+  const requestCalls = [];
+  let rebindCount = 0;
+  const mockLookup = async (host) => {
+    lookupCalls.push(host);
+    if (host === 'rebind-hop.test') {
+      rebindCount++;
+      return rebindCount === 1
+        ? [{ address: '93.184.216.34', family: 4 }]
+        : [{ address: '127.0.0.1', family: 4 }];
+    }
+    if (host === 'hop2-internal.test') {
+      return [{ address: '127.0.0.1', family: 4 }];
+    }
+    return [{ address: '93.184.216.34', family: 4 }];
+  };
+  const mockPinnedRequest = async (parsed, _init, pinnedAddr) => {
+    requestCalls.push({ url: parsed.toString(), pinnedAddr });
+    return new Response('', { status: 302, headers: { location: 'https://hop2-internal.test/secret' } });
+  };
+  await assert.rejects(
+    () => remoteUrlGuard.fetchSafeRemoteUrl(
+      'https://rebind-hop.test/start',
+      { method: 'GET' },
+      { forcePinnedHttp: true, lookup: mockLookup, pinnedRequest: mockPinnedRequest }
+    ),
+    /内网|保留|不安全/
+  );
+  assert.deepEqual(lookupCalls, ['rebind-hop.test', 'hop2-internal.test']);
+  assert.equal(requestCalls.length, 1);
+  assert.deepEqual(requestCalls[0].pinnedAddr, { address: '93.184.216.34', family: 4 });
 });
